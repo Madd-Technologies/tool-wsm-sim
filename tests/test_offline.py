@@ -5,7 +5,8 @@ import unittest
 
 from wsm_sim import flow
 from wsm_sim.cli import build_parser
-from wsm_sim.core import SimError, Simulator, audit_elements, format_ui, summarize_labels
+from wsm_sim.core import (SimError, Simulator, audit_elements, burst_command, diff_samples, format_timeline,
+                          format_ui, summarize_labels)
 from wsm_sim.mcp import TOOLS, Server
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
@@ -58,6 +59,15 @@ class FakeSim:
     def doctor(self):
         return [("macOS reachable over SSH", True, "fake")]
 
+    def settle(self, timeout=5, max_width=None, jpeg=False):
+        return {"stable": True, "seconds": 0.6, "frames": 2, "image": PNG}
+
+    def watch(self, seconds=3, interval_ms=250, tap=None):
+        return {"tapped": tap, "samples": 3, "seconds": seconds, "start": [], "timeline": []}
+
+    def burst(self, seconds=2, frames=12, columns=4, width=260, tap=None):
+        return {"image": PNG, "frames": frames, "columns": columns, "rows": 3, "times": [0.0], "video_bytes": 1}
+
 
 class FormatAndAudit(unittest.TestCase):
     def test_format_ui_is_compact(self):
@@ -79,6 +89,30 @@ class FormatAndAudit(unittest.TestCase):
 
     def test_audit_clean_screen(self):
         self.assertEqual(audit_elements([el("Button", "OK")], 3, Simulator.INTERACTIVE), [])
+
+
+class Watching(unittest.TestCase):
+    def test_timeline_reports_appear_and_gone_once(self):
+        samples = [{"t": 0, "labels": ["Button: Save"]},
+                   {"t": 0.25, "labels": ["Button: Save", "StaticText: Saving..."]},
+                   {"t": 0.5, "labels": ["Button: Save", "StaticText: Saving..."]},
+                   {"t": 1.1, "labels": ["Button: Save", "StaticText: Saved"]}]
+        tl = diff_samples(samples)
+        self.assertEqual(tl, [{"t": 0.25, "appeared": ["StaticText: Saving..."], "gone": []},
+                              {"t": 1.1, "appeared": ["StaticText: Saved"], "gone": ["StaticText: Saving..."]}])
+        text = format_timeline({"seconds": 1.1, "samples": 4, "tapped": "Save", "timeline": tl})
+        self.assertIn(" 0.25s + StaticText: Saving...", text)
+        self.assertIn(" 1.10s - StaticText: Saving...", text)
+        self.assertIn("nothing on screen changed", format_timeline({"seconds": 1, "samples": 2, "timeline": []}))
+
+    def test_burst_command_tiles_even_frames(self):
+        cmd = burst_command("ffmpeg", "in.mp4", "out.jpg", 2, 12, 4, 260)
+        vf = cmd[cmd.index("-vf") + 1]
+        self.assertIn("fps=6.0000", vf)
+        self.assertIn("tile=4x3", vf)
+        self.assertEqual(cmd[-1], "out.jpg")
+        other = burst_command("ffmpeg", "a", "b", 1, 10, 5, 200)
+        self.assertIn("tile=5x2", other[other.index("-vf") + 1])
 
 
 class Labels(unittest.TestCase):
@@ -167,7 +201,8 @@ class Mcp(unittest.TestCase):
                 "sim_push": {"bundle": "b", "payload": {"aps": {"alert": "hi"}}}, "sim_biometric": {"action": "match"},
                 "sim_clipboard": {"text": "x"}, "sim_add_media": {"path": "p"}, "sim_record": {"action": "start"},
                 "sim_app_data": {"bundle": "b", "what": "container"}, "sim_erase": {"confirm": True},
-                "sim_run_flow": {"steps": [{"assert": "OK"}]}, "sim_screenshot": {"full": True}}
+                "sim_run_flow": {"steps": [{"assert": "OK"}]}, "sim_screenshot": {"full": True},
+                "sim_settle": {}, "sim_watch": {}, "sim_burst": {}}
         for t in TOOLS:
             r = self.rpc("tools/call", {"name": t["name"], "arguments": args.get(t["name"], {})})["result"]
             self.assertFalse(r["isError"], (t["name"], r))
@@ -204,7 +239,8 @@ class Cli(unittest.TestCase):
                      ["privacy", "grant", "photos", "com.example"], ["push", "com.example", "hello"], ["record", "stop", "-o", "a.mp4"],
                      ["app-data", "pull", "com.example", "Library/x.plist"], ["flow", "f.json"], ["erase", "--yes"],
                      ["launch", "com.example", "--env", "A=1", "--capture"], ["launch", "com.example", "--keep"],
-                     ["settings", "--autocorrect", "off"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"]):
+                     ["settings", "--autocorrect", "off"], ["settle", "--max-width", "400"], ["watch", "4", "--tap", "Save"],
+                     ["burst", "1.5", "--frames", "9", "--columns", "3", "-o", "b.jpg"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"]):
             p.parse_args(argv)
 
 
