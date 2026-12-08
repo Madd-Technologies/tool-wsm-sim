@@ -2,7 +2,7 @@
 
 Everything runs through the system `ssh` and `scp` clients, so the only
 requirement on the host is OpenSSH (built into Windows 10 and later, macOS
-and Linux) and Python 3.9 or later.
+and Linux) and Python 3.10 or later.
 """
 
 from __future__ import annotations
@@ -114,6 +114,8 @@ class Simulator:
         self.c = self.g.c
         self._agent: Optional[str] = None
         self._scale_cache: dict[str, float] = {}
+        self._booted: Optional[tuple[float, dict]] = None  # (when, device): saves a simctl call per action
+        self._recording: dict[str, str] = {}
 
     # ---------- guest agent ----------
 
@@ -130,6 +132,10 @@ class Simulator:
 
     def agent(self, *args: str, scale: Optional[float] = None) -> dict:
         env = f"WSM_SIM_SCALE={scale} " if scale else ""
+        try:
+            env += f"WSM_SIM_WINDOW={shlex.quote(self.device()['name'])} "
+        except SimError:
+            pass
         cmd = env + "osascript -l JavaScript " + self.agent_path() + " " + " ".join(shlex.quote(str(a)) for a in args)
         out = self.g.run(cmd, check=False).strip().splitlines()
         if not out:
@@ -155,6 +161,8 @@ class Simulator:
 
     def device(self, want: Optional[str] = None) -> dict:
         want = want or self.c.device
+        if not want and self._booted and time.time() - self._booted[0] < 20:
+            return self._booted[1]
         devs = self.devices()
         if want:
             for d in devs:
@@ -163,6 +171,7 @@ class Simulator:
             raise SimError(f"no device named {want!r}; available: " + ", ".join(sorted({d['name'] for d in devs})))
         booted = [d for d in devs if d["state"] == "Booted"]
         if booted:
+            self._booted = (time.time(), booted[0])
             return booted[0]
         raise SimError("no device is booted: run `wsm-sim boot` (or pass a device name)")
 
@@ -178,6 +187,7 @@ class Simulator:
         if not target:
             raise SimError("no simulator devices: install an iOS runtime in Xcode (Settings > Components)")
         u = target["udid"]
+        self._booted = None
         if target["state"] != "Booted":
             self.g.run(f"xcrun simctl boot {u}", check=False)
         # bootstatus blocks until SpringBoard is up; the first boot of a runtime can take 20 minutes in a VM.
@@ -187,7 +197,16 @@ class Simulator:
         return self.device(u)
 
     def shutdown(self) -> None:
+        self._booted = None
         self.g.run("xcrun simctl shutdown all", check=False)
+
+    def erase(self, confirm: bool = False) -> None:
+        """Wipe the device to factory state: every app, account and setting on it is lost."""
+        if not confirm:
+            raise SimError("erase wipes every app and account on the device; pass confirm=True (CLI: --yes) to do it")
+        u = self.device()["udid"]
+        self._booted = None
+        self.g.run(f"xcrun simctl shutdown {u} >/dev/null 2>&1; xcrun simctl erase {u}", timeout=600)
 
     # ---------- apps ----------
 
@@ -227,10 +246,27 @@ class Simulator:
         self.g.run(f"rm -rf {work}", check=False)
         return {"bundle": bundle, "archs": archs, "device": u}
 
-    def launch(self, bundle: str, args: list[str] = ()) -> str:
+    def launch(self, bundle: str, args: list[str] = (), env: Optional[dict] = None, capture: bool = False) -> dict:
+        """Launch (restarting if running). env sets the app's environment; capture keeps its stdout and stderr
+        for console()."""
         u = self.device()["udid"]
-        return self.g.run(f"xcrun simctl launch --terminate-running-process {u} {shlex.quote(bundle)} "
-                          + " ".join(shlex.quote(a) for a in args)).strip()
+        pre = " ".join(f"SIMCTL_CHILD_{k}={shlex.quote(str(v))}" for k, v in (env or {}).items())
+        out_opts = ""
+        if capture:
+            base = f"/tmp/wsm-sim/console-{u}-{bundle}"
+            out_opts = f"--stdout={shlex.quote(base + '.out')} --stderr={shlex.quote(base + '.err')} "
+            self.g.run(f"mkdir -p /tmp/wsm-sim && : > {shlex.quote(base + '.out')} && : > {shlex.quote(base + '.err')}")
+        out = self.g.run(f"{pre} xcrun simctl launch --terminate-running-process {out_opts}{u} {shlex.quote(bundle)} "
+                         + " ".join(shlex.quote(a) for a in args)).strip()
+        pid = out.rsplit(":", 1)[-1].strip()
+        return {"bundle": bundle, "pid": int(pid) if pid.isdigit() else None, "captured": capture}
+
+    def console(self, bundle: str, tail: int = 300) -> str:
+        """stdout and stderr of an app launched with capture=True."""
+        u = self.device()["udid"]
+        base = shlex.quote(f"/tmp/wsm-sim/console-{u}-{bundle}")
+        return self.g.run(f"for f in {base}.out {base}.err; do [ -s \"$f\" ] && echo \"== ${{f##*.}}\" && tail -n {int(tail)} \"$f\"; done; true",
+                          check=False).strip() or "(no output captured; launch with capture=True)"
 
     def terminate(self, bundle: str) -> None:
         self.g.run(f"xcrun simctl terminate {self.device()['udid']} {shlex.quote(bundle)}", check=False)
@@ -267,7 +303,9 @@ class Simulator:
         self.g.run(f"mkdir -p /tmp/wsm-sim && xcrun simctl io {u} screenshot {remote} >/dev/null 2>&1")
         if u not in self._scale_cache:
             w = self.g.run(f"sips -g pixelWidth {remote} | awk '/pixelWidth/ {{print $2}}'").strip()
-            self._remember_scale(u, int(w))
+            pts = self.agent("screen")["screen"]["points"]["w"]
+            if pts:
+                self._scale_cache[u] = round(int(w) / pts, 4)
         return remote
 
     def screenshot(self, max_width: Optional[int] = None, jpeg: bool = False) -> bytes:
@@ -282,16 +320,13 @@ class Simulator:
         self.g.run(f"sips {opts}{remote} --out {small} >/dev/null")
         return self.g.fetch(small)
 
+    def screen(self) -> dict:
+        """The device screen: window title, size in points, scale and size in screenshot pixels."""
+        return self.agent("screen", scale=self.scale())["screen"]
+
     def full_width(self) -> int:
         """Width in pixels of a full-size screenshot (the coordinate frame)."""
-        s = self.scale()
-        return round(self.agent("ui", scale=s)["screen"]["points"]["w"] * s)
-
-    def _remember_scale(self, udid: str, png_width: int) -> None:
-        info = self.agent("ui")["screen"]
-        pts = info["points"]["w"]
-        if pts:
-            self._scale_cache[udid] = round(png_width / pts, 4)
+        return self.screen()["pixels"]["w"]
 
     def scale(self) -> float:
         u = self.device()["udid"]
@@ -299,51 +334,329 @@ class Simulator:
             self._capture(u)
         return self._scale_cache[u]
 
-    def ui(self) -> dict:
-        return self.agent("ui", scale=self.scale())
+    def ui(self, all: bool = False, visible: bool = True, text: Optional[str] = None, role: Optional[str] = None) -> dict:
+        """On-screen elements. all adds controls without a label; visible drops elements scrolled off screen;
+        text and role filter (text matches part of the label, case-insensitive)."""
+        r = self.agent("ui", *(["all"] if all else []), scale=self.scale())
+        px = r["screen"].get("pixels") or {}
+        els = r["elements"]
+        if visible and px:
+            els = [e for e in els if 0 <= e["x"] <= px["w"] and 0 <= e["y"] <= px["h"]]
+        if text:
+            els = [e for e in els if text.lower() in e["label"].lower()]
+        if role:
+            els = [e for e in els if e["role"].lower() == role.lower()]
+        r["elements"] = els
+        return r
 
-    def tap(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None, index: int = 0) -> dict:
+    def find(self, text: str, role: Optional[str] = None) -> list[dict]:
+        return self.ui(text=text, role=role)["elements"]
+
+    # ---------- touch and keys ----------
+
+    def tap(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None,
+            index: int = 0, role: Optional[str] = None, exact: bool = False) -> dict:
         if label is not None:
-            return self.agent("tap-label", label, str(index), scale=self.scale())
+            return self.agent("tap-label", label, str(index), role or "", "exact" if exact else "", scale=self.scale())
         if x is None or y is None:
             raise SimError("give a label, or both x and y")
         return self.agent("tap", str(x), str(y), scale=self.scale())
+
+    def _point(self, label: Optional[str], x: Optional[float], y: Optional[float], index: int = 0) -> tuple[float, float]:
+        if label is not None:
+            hits = self.find(label)
+            exact = [e for e in hits if e["label"].lower() == label.lower()]
+            hits = exact or hits
+            if len(hits) <= index:
+                raise SimError(f'no element matches "{label}"')
+            return hits[index]["x"], hits[index]["y"]
+        if x is None or y is None:
+            raise SimError("give a label, or both x and y")
+        return x, y
+
+    def double_tap(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None, index: int = 0) -> dict:
+        px, py = self._point(label, x, y, index)
+        return self.agent("double-tap", str(px), str(py), scale=self.scale())
+
+    def long_press(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None,
+                   ms: int = 800, index: int = 0) -> dict:
+        px, py = self._point(label, x, y, index)
+        return self.agent("long-press", str(px), str(py), str(int(ms)), scale=self.scale())
 
     def swipe(self, x1: float, y1: float, x2: float, y2: float, ms: int = 300) -> dict:
         return self.agent("swipe", str(x1), str(y1), str(x2), str(y2), str(ms), scale=self.scale())
 
     def scroll(self, direction: str = "down", amount: float = 0.5) -> dict:
         """Scroll the page: 'down' shows what's further down (drags up)."""
-        s = self.scale()
-        info = self.agent("ui", scale=s)["screen"]["points"]
-        w, h = info["w"] * s, info["h"] * s
-        cx, cy, d = w / 2, h / 2, h * min(max(amount, 0.1), 0.8) / 2
-        x1, y1, x2, y2 = {
-            "down": (cx, cy + d, cx, cy - d), "up": (cx, cy - d, cx, cy + d),
-            "left": (cx + d, cy, cx - d, cy), "right": (cx - d, cy, cx + d, cy),
-        }[direction]
+        px = self.screen()["pixels"]
+        w, h = px["w"], px["h"]
+        cx, cy = w / 2, h / 2
+        dv, dh = h * min(max(amount, 0.1), 0.8) / 2, w * min(max(amount, 0.1), 0.8) / 2
+        try:
+            x1, y1, x2, y2 = {
+                "down": (cx, cy + dv, cx, cy - dv), "up": (cx, cy - dv, cx, cy + dv),
+                "left": (cx + dh, cy, cx - dh, cy), "right": (cx - dh, cy, cx + dh, cy),
+            }[direction]
+        except KeyError:
+            raise SimError("direction must be down, up, left or right")
         return self.swipe(x1, y1, x2, y2, 350)
+
+    def scroll_to(self, text: str, direction: str = "down", max_swipes: int = 10) -> dict:
+        """Scroll until an element whose label contains text is on screen, and return it."""
+        before = None
+        for _ in range(max_swipes + 1):
+            r = self.ui(text=text)
+            if r["elements"]:
+                return r["elements"][0]
+            sig = tuple(e["label"] for e in self.ui()["elements"])
+            if sig == before:
+                break  # the page stopped moving
+            before = sig
+            self.scroll(direction, 0.6)
+            time.sleep(0.4)
+        raise SimError(f'"{text}" not found after scrolling {direction}')
 
     def type(self, text: str) -> dict:
         return self.agent("type", text)
 
-    def key(self, name: str) -> dict:
-        return self.agent("key", name)
+    def key(self, combo: str) -> dict:
+        """A key or combo: return, escape, delete, tab, space, arrows, home, end, pageup, pagedown, or e.g. cmd+a."""
+        return self.agent("key", combo)
 
     def home(self) -> dict:
         return self.agent("home")
 
+    def rotate(self, direction: str = "right") -> dict:
+        if direction not in ("left", "right"):
+            raise SimError("direction must be left or right")
+        return self.agent("rotate", direction)
+
+    def shake(self) -> dict:
+        return self.agent("shake")
+
     def wait_for(self, label: str, timeout: float = 30) -> dict:
         end = time.time() + timeout
         last: list[str] = []
-        while time.time() < end:
+        while True:
             els = self.ui()["elements"]
             for e in els:
                 if label.lower() in e["label"].lower():
                     return e
             last = [e["label"] for e in els]
-            time.sleep(1)
+            if time.time() >= end:
+                break
+            time.sleep(0.7)
         raise SimError(f'"{label}" did not appear within {timeout:g} s; on screen: ' + ", ".join(last[:30]))
+
+    def wait_gone(self, label: str, timeout: float = 30) -> dict:
+        end = time.time() + timeout
+        while True:
+            if not self.find(label):
+                return {"ok": True, "gone": label}
+            if time.time() >= end:
+                break
+            time.sleep(0.7)
+        raise SimError(f'"{label}" was still on screen after {timeout:g} s')
+
+    def assert_visible(self, label: str, timeout: float = 0) -> dict:
+        return self.wait_for(label, timeout)
+
+    def assert_not_visible(self, label: str, timeout: float = 0) -> dict:
+        return self.wait_gone(label, timeout)
+
+    # ---------- device state ----------
+
+    def _simctl(self, *parts: str, timeout: Optional[int] = None) -> str:
+        u = self.device()["udid"]
+        sub, rest = parts[0], parts[1:]
+        return self.g.run(f"xcrun simctl {sub} {u} " + " ".join(rest), timeout=timeout).strip()
+
+    def appearance(self, mode: Optional[str] = None) -> str:
+        """Get, or set to light or dark, the system appearance."""
+        if mode is None:
+            return self._simctl("ui", "appearance")
+        if mode not in ("light", "dark"):
+            raise SimError("appearance is light or dark")
+        self._simctl("ui", "appearance", mode)
+        return mode
+
+    CONTENT_SIZES = ("extra-small", "small", "medium", "large", "extra-large", "extra-extra-large",
+                     "extra-extra-extra-large", "accessibility-medium", "accessibility-large",
+                     "accessibility-extra-large", "accessibility-extra-extra-large",
+                     "accessibility-extra-extra-extra-large", "increment", "decrement")
+
+    def content_size(self, size: Optional[str] = None) -> str:
+        """Get or set Dynamic Type (the text size): large is the default; accessibility-* are the largest."""
+        if size is None:
+            return self._simctl("ui", "content_size")
+        if size not in self.CONTENT_SIZES:
+            raise SimError("content size is one of: " + ", ".join(self.CONTENT_SIZES))
+        self._simctl("ui", "content_size", size)
+        return size
+
+    def increase_contrast(self, on: Optional[bool] = None) -> str:
+        if on is None:
+            return self._simctl("ui", "increase_contrast")
+        self._simctl("ui", "increase_contrast", "enabled" if on else "disabled")
+        return "enabled" if on else "disabled"
+
+    def location(self, lat: Optional[float] = None, lon: Optional[float] = None) -> str:
+        """Set the device's GPS position, or clear it with no arguments."""
+        if lat is None or lon is None:
+            self._simctl("location", "clear")
+            return "cleared"
+        self._simctl("location", "set", f"{float(lat)},{float(lon)}")
+        return f"{float(lat)},{float(lon)}"
+
+    PRIVACY_SERVICES = ("all", "calendar", "contacts-limited", "contacts", "location", "location-always",
+                        "photos-add", "photos", "media-library", "microphone", "motion", "reminders", "siri", "camera")
+
+    def privacy(self, action: str, service: str, bundle: Optional[str] = None) -> str:
+        """grant, revoke or reset a permission (camera, photos, location, contacts, microphone, ...) for an app,
+        so tests skip or exercise the permission prompt."""
+        if action not in ("grant", "revoke", "reset"):
+            raise SimError("action is grant, revoke or reset")
+        if service not in self.PRIVACY_SERVICES:
+            raise SimError("service is one of: " + ", ".join(self.PRIVACY_SERVICES))
+        if action != "reset" and not bundle:
+            raise SimError("grant and revoke need a bundle id")
+        self._simctl("privacy", action, service, *( [shlex.quote(bundle)] if bundle else []))
+        return f"{action} {service}" + (f" for {bundle}" if bundle else "")
+
+    def push(self, bundle: str, payload: dict) -> str:
+        """Deliver a push notification to an app. payload is the APNs JSON, e.g. {"aps": {"alert": "Hi"}}."""
+        if "aps" not in payload:
+            payload = {"aps": payload}
+        remote = f"/tmp/wsm-sim/push-{int(time.time() * 1000)}.json"
+        self.g.put(json.dumps(payload).encode("utf-8"), remote)
+        self._simctl("push", shlex.quote(bundle), remote)
+        self.g.run(f"rm -f {remote}", check=False)
+        return "delivered"
+
+    def status_bar(self, clear: bool = False, time_text: str = "9:41", battery: int = 100, wifi_bars: int = 3,
+                   cellular_bars: int = 4, operator: str = "") -> str:
+        """Pin the status bar for clean screenshots (9:41, full battery and signal), or clear the override."""
+        if clear:
+            self._simctl("status_bar", "clear")
+            return "cleared"
+        self._simctl("status_bar", "override", "--time", shlex.quote(time_text), "--batteryState", "charged",
+                     "--batteryLevel", str(int(battery)), "--wifiMode", "active", "--wifiBars", str(int(wifi_bars)),
+                     "--cellularMode", "active", "--cellularBars", str(int(cellular_bars)), "--dataNetwork", "wifi",
+                     "--operatorName", shlex.quote(operator))
+        return "overridden"
+
+    def clipboard(self, text: Optional[str] = None) -> str:
+        """Read the device's pasteboard, or set it to text."""
+        u = self.device()["udid"]
+        if text is None:
+            return self.g.run(f"xcrun simctl pbpaste {u}", check=False)
+        self.g.run(f"xcrun simctl pbcopy {u}", stdin=text.encode("utf-8"))
+        return "copied"
+
+    def add_media(self, path: str) -> str:
+        """Add a photo or video from the host to the device's Photos library."""
+        p = Path(path)
+        if not p.is_file():
+            raise SimError(f"{path} not found")
+        remote = f"/tmp/wsm-sim/media-{int(time.time() * 1000)}{p.suffix.lower()}"
+        self.g.put(p.read_bytes(), remote)
+        self._simctl("addmedia", remote, timeout=300)
+        self.g.run(f"rm -f {remote}", check=False)
+        return f"added {p.name}"
+
+    def biometric(self, action: str) -> str:
+        """Face ID / Touch ID: enroll, unenroll, match (a successful scan) or fail (a failed scan)."""
+        u = self.device()["udid"]
+        n = f"xcrun simctl spawn {u} notifyutil"
+        cmds = {
+            "enroll": f"{n} -s com.apple.BiometricKit.enrollmentChanged 1 && {n} -p com.apple.BiometricKit.enrollmentChanged",
+            "unenroll": f"{n} -s com.apple.BiometricKit.enrollmentChanged 0 && {n} -p com.apple.BiometricKit.enrollmentChanged",
+            "match": f"{n} -p com.apple.BiometricKit_Sim.pearl.match && {n} -p com.apple.BiometricKit_Sim.fingerTouch.match",
+            "fail": f"{n} -p com.apple.BiometricKit_Sim.pearl.nomatch && {n} -p com.apple.BiometricKit_Sim.fingerTouch.nomatch",
+        }
+        if action not in cmds:
+            raise SimError("action is enroll, unenroll, match or fail")
+        self.g.run(cmds[action])
+        return action
+
+    # ---------- video ----------
+
+    def record_start(self) -> str:
+        u = self.device()["udid"]
+        if u in self._recording or self.g.run(f"test -f /tmp/wsm-sim/rec-{u}.pid && echo y || true").strip() == "y":
+            raise SimError("already recording; call record_stop first")
+        f, pid = f"/tmp/wsm-sim/rec-{u}.mp4", f"/tmp/wsm-sim/rec-{u}.pid"
+        self.g.run(f"mkdir -p /tmp/wsm-sim && rm -f {f} && (nohup xcrun simctl io {u} recordVideo --codec=h264 --force {f} "
+                   f">/tmp/wsm-sim/rec-{u}.log 2>&1 & echo $! > {pid})")
+        time.sleep(1.0)
+        self._recording[u] = f
+        return "recording"
+
+    def record_stop(self) -> bytes:
+        """Stop recording and return the MP4."""
+        u = self.device()["udid"]
+        f, pid = f"/tmp/wsm-sim/rec-{u}.mp4", f"/tmp/wsm-sim/rec-{u}.pid"
+        out = self.g.run(
+            f"p=$(cat {pid} 2>/dev/null) || {{ echo none; exit 0; }}; kill -INT $p 2>/dev/null; "
+            f"for i in $(seq 1 60); do kill -0 $p 2>/dev/null || break; sleep 0.25; done; rm -f {pid}; echo done",
+            timeout=60).strip()
+        self._recording.pop(u, None)
+        if out == "none":
+            raise SimError("not recording; call record_start first")
+        return self.g.fetch(f)
+
+    # ---------- app data and diagnostics ----------
+
+    def container(self, bundle: str, kind: str = "data") -> str:
+        """The app's folder in the guest: app (the bundle), data (Documents, Library), or a group id."""
+        return self._simctl("get_app_container", shlex.quote(bundle), shlex.quote(kind))
+
+    def files(self, bundle: str, path: str = "", depth: int = 3) -> str:
+        """List files in the app's data container (sizes and paths relative to it)."""
+        root = self.container(bundle) + ("/" + path.strip("/") if path else "")
+        return self.g.run(f"cd {shlex.quote(root)} && find . -maxdepth {int(depth)} -type f -exec ls -ln {{}} + "
+                          f"| awk '{{print $5, $9}}' | head -500", check=False).strip()
+
+    def pull(self, bundle: str, path: str) -> bytes:
+        """Read a file from the app's data container, e.g. Library/Preferences/<bundle>.plist."""
+        if ".." in Path(path).parts:
+            raise SimError("path must stay inside the container")
+        return self.g.fetch(self.container(bundle) + "/" + path.lstrip("/"))
+
+    def defaults(self, bundle: str) -> dict:
+        """The app's UserDefaults as JSON (values that aren't JSON types come back as strings)."""
+        plist = shlex.quote(self.container(bundle) + f"/Library/Preferences/{bundle}.plist")
+        out = self.g.run(f"[ -f {plist} ] || {{ echo '{{}}'; exit 0; }}; plutil -convert json -r -o - {plist} 2>/dev/null "
+                         f"|| plutil -p {plist}", check=False)
+        try:
+            return json.loads(out)
+        except ValueError:
+            return {"_text": out.strip()}
+
+    def _executable(self, bundle: str) -> str:
+        app = self.container(bundle, "app")
+        return self.g.run(f"/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' {shlex.quote(app + '/Info.plist')}").strip()
+
+    def crashes(self, bundle: str, latest: bool = False) -> str:
+        """The app's crash reports: a list, or with latest=True the newest report's text."""
+        exe = shlex.quote(self._executable(bundle))
+        d = "~/Library/Logs/DiagnosticReports"
+        if not latest:
+            return self.g.run(f"ls -t {d} 2>/dev/null | grep -i -- ^{exe} | head -20", check=False).strip() or "(no crash reports)"
+        return self.g.run(f"f=$(ls -t {d} 2>/dev/null | grep -i -- ^{exe} | head -1); [ -n \"$f\" ] && head -c 60000 {d}/\"$f\" "
+                          f"|| echo '(no crash reports)'", check=False).strip()
+
+    # ---------- checks ----------
+
+    INTERACTIVE = {"button", "link", "checkbox", "radiobutton", "switch", "toggle", "slider", "textfield",
+                   "securetextfield", "searchfield", "popupbutton", "menubutton", "tab", "incrementor", "textarea"}
+
+    def audit(self) -> list[dict]:
+        """Accessibility checks on the current screen: controls without a label, touch targets under 44 pt
+        (Apple's minimum), and several controls sharing one label."""
+        r = self.ui(all=True)
+        scale = r["screen"]["scale"] or 3
+        return audit_elements(r["elements"], scale, self.INTERACTIVE)
 
     # ---------- health ----------
 
@@ -369,6 +682,43 @@ class Simulator:
         except SimError as e:
             checks.append(("Booted device", False, str(e)))
         return checks
+
+
+def audit_elements(elements: list[dict], scale: float, interactive: set) -> list[dict]:
+    issues: list[dict] = []
+    seen: dict[str, list[dict]] = {}
+    for e in elements:
+        role = e["role"].lower()
+        is_control = role in interactive
+        where = {"role": e["role"], "label": e["label"], "x": e["x"], "y": e["y"]}
+        if not e["label"].strip() and (is_control or e.get("actions")):
+            issues.append({"issue": "no label", "detail": "VoiceOver users can't tell what this control does", **where})
+            continue
+        if is_control:
+            w, h = e["w"] / scale, e["h"] / scale
+            if w < 44 or h < 44:
+                issues.append({"issue": "small touch target",
+                               "detail": f"{w:.0f}x{h:.0f} pt; Apple's minimum is 44x44 pt", **where})
+            seen.setdefault(e["label"].strip().lower(), []).append(e)
+    for label, group in seen.items():
+        if len(group) > 1:
+            issues.append({"issue": "shared label", "detail": f"{len(group)} controls are all called this",
+                           "role": group[0]["role"], "label": group[0]["label"], "x": group[0]["x"], "y": group[0]["y"]})
+    return issues
+
+
+def format_ui(ui: dict) -> str:
+    """A compact table of elements: about a third of the JSON's size, for people and agents."""
+    lines = []
+    for e in ui["elements"]:
+        acts = " [" + ",".join(a.replace("AX", "").lower() for a in e["actions"]) + "]" if e["actions"] else ""
+        label = e["label"].replace("\n", " ")
+        if len(label) > 160:
+            label = label[:157] + "..."
+        lines.append(f'{e["x"]},{e["y"]} {e["role"]} "{label}"{acts}')
+    px = ui.get("screen", {}).get("pixels")
+    head = f"screen {px['w']}x{px['h']} px" if px else "screen"
+    return head + f", {len(lines)} elements (x,y = centre in screenshot pixels)\n" + "\n".join(lines)
 
 
 def png_size(png: bytes) -> tuple[int, int]:

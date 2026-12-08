@@ -8,25 +8,21 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import Config, SimError, Simulator
+from .core import Config, SimError, Simulator, format_ui
+from .flow import load_flow, run_flow
+
+KEYS_HELP = "return, escape, delete, tab, space, up, down, left, right, home, end, pageup, pagedown, or a combo like cmd+a"
 
 
 def _print(value, as_json: bool) -> None:
-    if as_json or not isinstance(value, (str, list)):
-        print(json.dumps(value, indent=None if as_json else 2))
-    elif isinstance(value, list):
-        for item in value:
-            print(item if isinstance(item, str) else json.dumps(item))
-    else:
+    if as_json:
+        print(json.dumps(value))
+    elif isinstance(value, str):
         print(value)
-
-
-def _ui_text(ui: dict) -> str:
-    lines = []
-    for e in ui["elements"]:
-        acts = " [" + ",".join(a.replace("AX", "").lower() for a in e["actions"]) + "]" if e["actions"] else ""
-        lines.append(f'{e["x"]:>5},{e["y"]:<5} {e["role"]:<14} {e["label"]}{acts}')
-    return "\n".join(lines)
+    elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+        print("\n".join(value))
+    else:
+        print(json.dumps(value, indent=2))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,122 +36,284 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", help="device name or UDID (default: the booted one, or $WSM_SIM_DEVICE)")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
-    sub.add_parser("doctor", help="check SSH, Xcode, runtimes, Accessibility and the booted device")
-    sub.add_parser("devices", help="list simulator devices")
-    b = sub.add_parser("boot", help="boot a device and open it in the Simulator app")
-    b.add_argument("name", nargs="?", help="device name or UDID")
-    sub.add_parser("shutdown", help="shut down every simulator device")
+    def cmd(name: str, text: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, help=text, description=text)
 
-    i = sub.add_parser("install", help="install a simulator build (.app folder, .tar.gz, .zip or URL)")
-    i.add_argument("source")
-    for name, text in (("launch", "launch an app (restarting it if running)"), ("terminate", "stop an app"),
-                       ("uninstall", "remove an app")):
-        s = sub.add_parser(name, help=text)
-        s.add_argument("bundle", help="bundle identifier")
-        if name == "launch":
-            s.add_argument("args", nargs="*", help="launch arguments")
-    sub.add_parser("apps", help="list installed user apps")
-    o = sub.add_parser("open-url", help="open a URL or deep link on the device")
-    o.add_argument("url")
-    lg = sub.add_parser("logs", help="recent log lines from an app")
+    # devices and apps
+    cmd("doctor", "check SSH, Xcode, runtimes, Accessibility and the booted device")
+    cmd("devices", "list simulator devices")
+    cmd("boot", "boot a device and open it in the Simulator app").add_argument("name", nargs="?", help="device name or UDID")
+    cmd("shutdown", "shut down every simulator device")
+    cmd("erase", "wipe the device: every app, account and setting").add_argument("--yes", action="store_true", help="really erase")
+    cmd("install", "install a simulator build (.app folder, .tar.gz, .zip or URL)").add_argument("source")
+    la = cmd("launch", "launch an app, restarting it if it runs")
+    la.add_argument("bundle")
+    la.add_argument("args", nargs="*", help="launch arguments")
+    la.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="environment variable for the app (repeatable)")
+    la.add_argument("--capture", action="store_true", help="keep stdout/stderr for `console`")
+    for name, text in (("terminate", "stop an app"), ("uninstall", "remove an app and its data")):
+        cmd(name, text).add_argument("bundle")
+    cmd("apps", "list installed user apps")
+    cmd("open-url", "open a URL or deep link on the device").add_argument("url")
+    lg = cmd("logs", "recent log lines from an app")
     lg.add_argument("bundle")
     lg.add_argument("--seconds", type=int, default=120)
     lg.add_argument("--grep")
 
-    sh = sub.add_parser("screenshot", help="save a PNG of the device screen")
+    # screen
+    sh = cmd("screenshot", "save a PNG of the device screen")
     sh.add_argument("-o", "--output", default="screenshot.png")
-    sub.add_parser("ui", help="list on-screen elements with their centre points")
-    t = sub.add_parser("tap", help="tap an element by label, or a point with --x/--y")
+    sh.add_argument("--max-width", type=int, help="shrink to this width (saves a JPEG if the name ends in .jpg)")
+    u = cmd("ui", "list on-screen elements with their centre points")
+    u.add_argument("--all", action="store_true", help="include controls with no label")
+    u.add_argument("--text", help="only labels containing this")
+    u.add_argument("--role", help="only this role, e.g. Button")
+    cmd("audit", "accessibility check: missing labels, small touch targets, shared labels")
+
+    # touch and keys
+    t = cmd("tap", "tap an element by label, or a point with --x/--y")
     t.add_argument("label", nargs="?")
     t.add_argument("--x", type=float)
     t.add_argument("--y", type=float)
     t.add_argument("--index", type=int, default=0, help="which match, when several share the label")
-    sw = sub.add_parser("swipe", help="drag from one point to another")
+    t.add_argument("--role", help="only match this role, e.g. Button")
+    t.add_argument("--exact", action="store_true", help="whole-label matches only")
+    g = t.add_mutually_exclusive_group()
+    g.add_argument("--double", action="store_true", help="double-tap")
+    g.add_argument("--long", type=int, nargs="?", const=800, metavar="MS", help="long-press (default 800 ms)")
+    sw = cmd("swipe", "drag from one point to another")
     for a in ("x1", "y1", "x2", "y2"):
         sw.add_argument(a, type=float)
     sw.add_argument("--ms", type=int, default=300)
-    sc = sub.add_parser("scroll", help="scroll the page")
+    sc = cmd("scroll", "scroll the page, or with --to until a label is on screen")
     sc.add_argument("direction", nargs="?", default="down", choices=["down", "up", "left", "right"])
     sc.add_argument("--amount", type=float, default=0.5, help="fraction of the screen, 0.1 to 0.8")
-    ty = sub.add_parser("type", help="type text into the focused field")
-    ty.add_argument("text")
-    k = sub.add_parser("key", help="press a key")
-    k.add_argument("name", choices=["return", "escape", "delete", "tab", "space", "up", "down", "left", "right"])
-    sub.add_parser("home", help="press the Home button")
-    w = sub.add_parser("wait", help="wait until an element with this label appears")
+    sc.add_argument("--to", metavar="TEXT", help="keep scrolling until an element with this label shows")
+    cmd("type", "type text into the focused field").add_argument("text")
+    cmd("key", "press a key: " + KEYS_HELP).add_argument("combo")
+    cmd("home", "press the Home button")
+    cmd("rotate", "rotate the device").add_argument("direction", nargs="?", default="right", choices=["left", "right"])
+    cmd("shake", "shake gesture")
+    w = cmd("wait", "wait until an element with this label appears (or with --gone disappears)")
     w.add_argument("label")
     w.add_argument("--timeout", type=float, default=30)
+    w.add_argument("--gone", action="store_true")
+    asr = cmd("assert", "fail unless an element with this label is on screen now (--not: is absent)")
+    asr.add_argument("label")
+    asr.add_argument("--not", dest="absent", action="store_true")
 
-    sub.add_parser("mcp", help="run as an MCP server over stdio")
+    # device state
+    st = cmd("settings", "show or change appearance, text size, contrast, location and status bar")
+    st.add_argument("--appearance", choices=["light", "dark"])
+    st.add_argument("--text-size", choices=list(Simulator.CONTENT_SIZES), help="Dynamic Type size")
+    st.add_argument("--contrast", choices=["on", "off"], help="Increase Contrast")
+    st.add_argument("--location", metavar="LAT,LON", help="GPS position, or 'clear'")
+    st.add_argument("--status-bar", choices=["demo", "clear"], help="demo pins 9:41 and full bars")
+    pv = cmd("privacy", "grant, revoke or reset an app permission")
+    pv.add_argument("action", choices=["grant", "revoke", "reset"])
+    pv.add_argument("service", choices=list(Simulator.PRIVACY_SERVICES))
+    pv.add_argument("bundle", nargs="?")
+    pu = cmd("push", "send a push notification to an app")
+    pu.add_argument("bundle")
+    pu.add_argument("payload", help='APNs JSON, a path to a .json file, or plain text for the alert')
+    cmd("biometric", "Face ID / Touch ID").add_argument("action", choices=["enroll", "unenroll", "match", "fail"])
+    cb = cmd("clipboard", "read the pasteboard, or set it")
+    cb.add_argument("text", nargs="?")
+    cmd("add-media", "add a photo or video to the device's Photos").add_argument("path")
+    rc = cmd("record", "record the screen: start, then stop -o file.mp4")
+    rc.add_argument("action", choices=["start", "stop"])
+    rc.add_argument("-o", "--output", default="recording.mp4")
+
+    # app data
+    ad = cmd("app-data", "inspect an app: files, defaults, pull, container, console, crashes")
+    ad.add_argument("what", choices=["files", "defaults", "pull", "container", "console", "crashes"])
+    ad.add_argument("bundle")
+    ad.add_argument("path", nargs="?", help="for files: a subfolder; for pull: the file")
+    ad.add_argument("-o", "--output", help="for pull: save here instead of printing")
+    ad.add_argument("--latest", action="store_true", help="for crashes: print the newest report")
+
+    fl = cmd("flow", "run a JSON test flow (see the README)")
+    fl.add_argument("file")
+    fl.add_argument("--out", help="folder for screenshots", default=None)
+
+    cmd("mcp", "run as an MCP server over stdio")
     return p
+
+
+def _payload(text: str) -> dict:
+    p = Path(text)
+    if text.endswith(".json") and p.is_file():
+        text = p.read_text(encoding="utf-8-sig")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {"aps": {"alert": text}}
+    if not isinstance(data, dict):
+        raise SimError("the payload must be a JSON object")
+    return data
+
+
+def _dispatch(sim: Simulator, args: argparse.Namespace):
+    c = args.cmd
+    if c == "devices":
+        devs = sim.devices()
+        return devs if args.json else [f'{d["state"]:<9} {d["name"]:<28} {d["runtime"]:<10} {d["udid"]}' for d in devs]
+    if c == "boot":
+        return sim.boot(args.name)
+    if c == "shutdown":
+        return sim.shutdown() or "shut down"
+    if c == "erase":
+        return sim.erase(args.yes) or "erased"
+    if c == "install":
+        return sim.install(args.source)
+    if c == "launch":
+        env = dict(e.split("=", 1) for e in args.env if "=" in e)
+        return sim.launch(args.bundle, args.args, env, args.capture)
+    if c == "terminate":
+        return sim.terminate(args.bundle) or "stopped"
+    if c == "uninstall":
+        return sim.uninstall(args.bundle) or "removed"
+    if c == "apps":
+        return sim.apps()
+    if c == "open-url":
+        return sim.open_url(args.url) or "opened"
+    if c == "logs":
+        return sim.logs(args.bundle, args.seconds, args.grep)
+    if c == "screenshot":
+        jpeg = args.output.lower().endswith((".jpg", ".jpeg"))
+        data = sim.screenshot(args.max_width, jpeg)
+        Path(args.output).write_bytes(data)
+        saved = str(Path(args.output).resolve())
+        return {"saved": saved, "bytes": len(data)} if args.json else saved
+    if c == "ui":
+        r = sim.ui(args.all, True, args.text, args.role)
+        return r if args.json else format_ui(r)
+    if c == "audit":
+        issues = sim.audit()
+        if args.json:
+            return issues
+        return [f'{i["issue"]}: {i["role"]} "{i["label"]}" at {i["x"]},{i["y"]} ({i["detail"]})' for i in issues] or "no issues found"
+    if c == "tap":
+        if args.double:
+            return sim.double_tap(args.label, args.x, args.y, args.index)
+        if args.long:
+            return sim.long_press(args.label, args.x, args.y, args.long, args.index)
+        return sim.tap(args.label, args.x, args.y, args.index, args.role, args.exact)
+    if c == "swipe":
+        return sim.swipe(args.x1, args.y1, args.x2, args.y2, args.ms)
+    if c == "scroll":
+        return sim.scroll_to(args.to, args.direction) if args.to else sim.scroll(args.direction, args.amount)
+    if c == "type":
+        return sim.type(args.text)
+    if c == "key":
+        return sim.key(args.combo)
+    if c == "home":
+        return sim.home()
+    if c == "rotate":
+        return sim.rotate(args.direction)
+    if c == "shake":
+        return sim.shake()
+    if c == "wait":
+        return sim.wait_gone(args.label, args.timeout) if args.gone else sim.wait_for(args.label, args.timeout)
+    if c == "assert":
+        return sim.assert_not_visible(args.label) if args.absent else sim.assert_visible(args.label)
+    if c == "settings":
+        done = []
+        if args.appearance:
+            done.append("appearance " + sim.appearance(args.appearance))
+        if args.text_size:
+            done.append("text size " + sim.content_size(args.text_size))
+        if args.contrast:
+            done.append("contrast " + sim.increase_contrast(args.contrast == "on"))
+        if args.location:
+            if args.location == "clear":
+                done.append("location " + sim.location())
+            else:
+                lat, lon = (float(n) for n in args.location.split(","))
+                done.append("location " + sim.location(lat, lon))
+        if args.status_bar:
+            done.append("status bar " + sim.status_bar(clear=args.status_bar == "clear"))
+        if done:
+            return "; ".join(done)
+        return {"appearance": sim.appearance(), "content_size": sim.content_size(), "increase_contrast": sim.increase_contrast()}
+    if c == "privacy":
+        return sim.privacy(args.action, args.service, args.bundle)
+    if c == "push":
+        return sim.push(args.bundle, _payload(args.payload))
+    if c == "biometric":
+        return sim.biometric(args.action)
+    if c == "clipboard":
+        return sim.clipboard(args.text)
+    if c == "add-media":
+        return sim.add_media(args.path)
+    if c == "record":
+        if args.action == "start":
+            return sim.record_start()
+        data = sim.record_stop()
+        Path(args.output).write_bytes(data)
+        return str(Path(args.output).resolve())
+    if c == "app-data":
+        w, b = args.what, args.bundle
+        if w == "files":
+            return sim.files(b, args.path or "") or "(empty)"
+        if w == "defaults":
+            return sim.defaults(b)
+        if w == "container":
+            return sim.container(b)
+        if w == "console":
+            return sim.console(b)
+        if w == "crashes":
+            return sim.crashes(b, args.latest)
+        if not args.path:
+            raise SimError("pull needs a path inside the app's data container")
+        data = sim.pull(b, args.path)
+        if args.output:
+            Path(args.output).write_bytes(data)
+            return str(Path(args.output).resolve())
+        return data.decode("utf-8", "replace")
+    if c == "flow":
+        report = run_flow(sim, load_flow(args.file), args.out)
+        report.pop("_failure_png", None)
+        if args.json:
+            return report
+        lines = [f'{"ok " if s["ok"] else "NO "} {s["step"]:>3}. {s["action"]} {json.dumps(s["value"])} ({s["ms"]} ms)'
+                 + (f'\n       {s["error"]}' if not s["ok"] else "") for s in report["steps"]]
+        lines.append(("passed" if report["ok"] else f'failed at step {report["failed_step"]}') + f' in {report["seconds"]} s'
+                     + (f'; screenshot: {report["failure_screenshot"]}' if report.get("failure_screenshot") else ""))
+        if not report["ok"]:
+            raise _FlowFailed("\n".join(lines))
+        return lines
+    raise SimError(f"unknown command {c}")
+
+
+class _FlowFailed(Exception):
+    pass
 
 
 def run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "mcp":
-        from .mcp import serve
-        return serve(Config(device=args.device) if args.device else None)
-
+        return __import__("wsm_sim.mcp", fromlist=["serve"]).serve(Config(device=args.device) if args.device else None)
     cfg = Config()
     if args.device:
         cfg.device = args.device
     sim = Simulator(cfg)
-    j = args.json
     try:
-        c = args.cmd
-        if c == "doctor":
+        if args.cmd == "doctor":
             checks = sim.doctor()
-            if j:
+            if args.json:
                 _print([{"check": n, "ok": ok, "detail": d} for n, ok, d in checks], True)
             else:
                 for n, ok, d in checks:
                     print(f"{'ok ' if ok else 'NO '} {n}: {d}")
             return 0 if all(ok for _, ok, _ in checks) else 1
-        if c == "devices":
-            devs = sim.devices()
-            _print(devs if j else [f'{d["state"]:<9} {d["name"]:<28} {d["runtime"]:<10} {d["udid"]}' for d in devs], j)
-        elif c == "boot":
-            _print(sim.boot(args.name), j)
-        elif c == "shutdown":
-            sim.shutdown()
-        elif c == "install":
-            _print(sim.install(args.source), j)
-        elif c == "launch":
-            _print(sim.launch(args.bundle, args.args), j)
-        elif c == "terminate":
-            sim.terminate(args.bundle)
-        elif c == "uninstall":
-            sim.uninstall(args.bundle)
-        elif c == "apps":
-            _print(sim.apps(), j)
-        elif c == "open-url":
-            sim.open_url(args.url)
-        elif c == "logs":
-            print(sim.logs(args.bundle, args.seconds, args.grep))
-        elif c == "screenshot":
-            png = sim.screenshot()
-            Path(args.output).write_bytes(png)
-            _print({"saved": str(Path(args.output).resolve()), "bytes": len(png)} if j else str(Path(args.output).resolve()), j)
-        elif c == "ui":
-            ui = sim.ui()
-            print(json.dumps(ui) if j else _ui_text(ui))
-        elif c == "tap":
-            _print(sim.tap(args.label, args.x, args.y, args.index), j)
-        elif c == "swipe":
-            _print(sim.swipe(args.x1, args.y1, args.x2, args.y2, args.ms), j)
-        elif c == "scroll":
-            _print(sim.scroll(args.direction, args.amount), j)
-        elif c == "type":
-            _print(sim.type(args.text), j)
-        elif c == "key":
-            _print(sim.key(args.name), j)
-        elif c == "home":
-            _print(sim.home(), j)
-        elif c == "wait":
-            _print(sim.wait_for(args.label, args.timeout), j)
+        _print(_dispatch(sim, args), args.json)
         return 0
+    except _FlowFailed as e:
+        print(str(e))
+        return 1
     except SimError as e:
-        if j:
+        if args.json:
             print(json.dumps({"ok": False, "error": str(e)}))
         else:
             print(f"wsm-sim: {e}", file=sys.stderr)

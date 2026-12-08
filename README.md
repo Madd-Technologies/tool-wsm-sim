@@ -5,7 +5,7 @@ Drive the iOS Simulator inside [WSM](https://github.com/mxhm11cr/WSM)'s macOS VM
 - **`wsm-sim`**, a command line for people and scripts.
 - **An MCP server** (`wsm-sim mcp`), so AI coding agents such as Claude Code, Codex, Antigravity and Cursor can test iOS apps themselves.
 
-It's pure Python (3.9+, standard library only) and talks to the guest over the SSH connection WSM already sets up. Nothing gets installed in macOS: a small JavaScript-for-Automation agent is uploaded to `/tmp` and run with `osascript`.
+It's pure Python (3.10+, standard library only) and talks to the guest over the SSH connection WSM already sets up. Nothing gets installed in macOS: a small JavaScript-for-Automation agent is uploaded to `/tmp` and run with `osascript`.
 
 ## How it works
 
@@ -49,35 +49,88 @@ pip install git+https://github.com/Madd-Technologies/tool-wsm-sim
 
 or, from a clone, `pip install .`. You can also run it without installing: `python -m wsm_sim …` from the repository folder.
 
+## What it can do
+
+| Area | Commands (CLI) | MCP tools |
+|---|---|---|
+| Devices | `doctor`, `devices`, `boot`, `shutdown`, `erase --yes` | `sim_doctor`, `sim_devices`, `sim_boot`, `sim_erase` |
+| Apps | `install`, `launch` (with `--env` and `--capture`), `terminate`, `uninstall`, `apps`, `open-url`, `logs` | `sim_install`, `sim_launch`, `sim_terminate`, `sim_uninstall`, `sim_apps`, `sim_open_url`, `sim_logs` |
+| Reading the screen | `screenshot`, `ui` (`--all`, `--text`, `--role`), `audit` | `sim_screenshot`, `sim_ui`, `sim_audit` |
+| Touch and keys | `tap` (by label or point, `--double`, `--long`), `swipe`, `scroll` (`--to TEXT`), `type`, `key` (combos such as `cmd+a`), `home`, `rotate`, `shake` | `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_hardware` |
+| Waiting and checking | `wait` (`--gone`), `assert` (`--not`) | `sim_wait_for` |
+| Device states | `settings` (light or dark, Dynamic Type, Increase Contrast, GPS location, a demo status bar), `privacy` (grant, revoke or reset permissions), `push`, `biometric` (Face ID / Touch ID), `clipboard`, `add-media` | `sim_settings`, `sim_privacy`, `sim_push`, `sim_biometric`, `sim_clipboard`, `sim_add_media` |
+| Evidence | `record start` / `record stop -o run.mp4` | `sim_record` |
+| App internals | `app-data files`, `defaults`, `pull`, `container`, `console`, `crashes` | `sim_app_data` |
+| Repeatable tests | `flow test.json` | `sim_run_flow` |
+
 ## Command line
 
 ```powershell
 wsm-sim doctor                       # checks SSH, Xcode, runtime, Accessibility, booted device
 wsm-sim boot "iPhone 17 Pro"         # the first boot of a runtime can take 20 minutes in a VM
 wsm-sim install .\MyApp.tar.gz       # .app folder, .tar.gz, .zip, or an https URL
-wsm-sim launch com.example.myapp
-wsm-sim screenshot -o home.png
-wsm-sim ui                           # x,y  role  label  [press]
+wsm-sim launch com.example.myapp --env UITEST=1 --capture
+wsm-sim screenshot -o home.png       # or -o home.jpg --max-width 600 for a small copy
+wsm-sim ui                           # x,y role "label" [press]
 wsm-sim tap "Settings"               # by accessibility label (exact first, then substring)
+wsm-sim tap "Delete" --role Button --index 1
 wsm-sim tap --x 600 --y 1200         # or by screenshot pixel
-wsm-sim scroll down
-wsm-sim swipe 600 2000 600 800 --ms 250
+wsm-sim tap "Photo" --long           # long-press; --double for a double tap
+wsm-sim scroll --to "Privacy Policy" # scroll until it's on screen
 wsm-sim tap "Search"; wsm-sim type "hello"; wsm-sim key return
 wsm-sim wait "Welcome" --timeout 30
-wsm-sim logs com.example.myapp --seconds 60 --grep error
-wsm-sim open-url "myapp://settings"
-wsm-sim shutdown
+wsm-sim assert "Error" --not
+wsm-sim settings --appearance dark --text-size accessibility-large --location 51.5072,-0.1276
+wsm-sim privacy grant photos com.example.myapp
+wsm-sim push com.example.myapp '{"aps":{"alert":{"title":"Hi","body":"Test"}}}'
+wsm-sim biometric enroll; wsm-sim biometric match
+wsm-sim record start; wsm-sim record stop -o run.mp4
+wsm-sim app-data defaults com.example.myapp
+wsm-sim app-data console com.example.myapp
+wsm-sim app-data crashes com.example.myapp --latest
+wsm-sim audit                        # missing labels, touch targets under 44 pt, shared labels
+wsm-sim flow checkout.json --out shots
 ```
 
-Add `--json` to any command for machine-readable output, and `--device NAME|UDID` to target a specific device.
+Add `--json` to any command for machine-readable output, and `--device NAME|UDID` to target a specific device. With several devices booted, each command drives that device's own window.
+
+## Flows
+
+A flow is a JSON list of steps. Each step has one action, whose value is its main argument, plus options. Every step is checked before any of them runs. A flow stops at the first failure and saves a screenshot of it.
+
+```json
+[
+  {"launch": "com.example.myapp", "env": {"UITEST": "1"}},
+  {"privacy": "grant", "service": "photos", "bundle": "com.example.myapp"},
+  {"wait": "Sign in", "timeout": 20},
+  {"tap": "Email"}, {"type": "demo@example.com"}, {"key": "return"},
+  {"tap": "Continue", "role": "Button"},
+  {"scroll_to": "Terms of Service"},
+  {"assert": "Welcome"},
+  {"assert_not": "Something went wrong"},
+  {"appearance": "dark"},
+  {"screenshot": "home-dark"}
+]
+```
+
+The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard` and `status_bar`. A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
 
 ## MCP server
 
-The server speaks MCP over stdio and needs no dependencies. It provides these tools:
+The server speaks MCP over stdio and needs no dependencies. Its tools are listed in the table above. A few choices keep it cheap for agents:
 
-`sim_doctor`, `sim_devices`, `sim_boot`, `sim_install`, `sim_launch`, `sim_terminate`, `sim_apps`, `sim_open_url`, `sim_logs`, `sim_screenshot`, `sim_ui`, `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_home`, `sim_wait_for`.
+- `sim_ui` returns a compact table by default, about a third the size of the JSON.
+- The action tools take `observe: true`, which returns the next screen's elements with the result, so an agent needs no separate `sim_ui` call.
+- `sim_screenshot` returns a JPEG shrunk to 600 px wide, about 40 KB instead of over 1 MB. A note with it gives the factor that turns points read off the image into tap coordinates. Pass `full: true` for the full-size PNG, or `save_to` to write it to disk.
+- `sim_run_flow` runs a whole test in one call, and returns a screenshot if it fails.
 
-`sim_screenshot` returns a JPEG shrunk to 600 px wide, about 40 KB instead of over 1 MB, so it doesn't fill an agent's context. A note with it gives the factor that turns points read off the image into tap coordinates. Pass `full: true` for the full-size PNG. Agents usually do best with `sim_ui` plus `sim_tap` by label, keeping screenshots for checking how things look.
+Agents usually do best with `sim_ui` plus `sim_tap` by label, keeping screenshots for checking how things look.
+
+### Testing any app
+
+- **Native and cross-platform apps** (Swift, React Native, Expo, Flutter, .NET MAUI): install a simulator build. Flutter and other apps that draw their own UI only expose what they label for accessibility, so labelled widgets work best. Otherwise use coordinates from a screenshot.
+- **Web apps**: `open-url https://…` opens Safari, and Safari's page content is in the accessibility tree too.
+- **Every state**: switch to dark mode and large text, deny or grant each permission, set a GPS position, deliver a push, fail Face ID, and run `audit` on each screen.
 
 **Claude Code**
 
@@ -122,7 +175,8 @@ open("shot.png", "wb").write(sim.screenshot())
 - **The window must stay at 100% zoom.** Taps map the device window's points to screenshot pixels with the scale measured from a screenshot, so resizing the Simulator window mid-run can throw taps off. Run `ui` again after resizing.
 - **Typing uses the Mac keyboard.** `type` sends keystrokes to the Simulator. Tap a text field first. If the software keyboard hides itself, that's the Simulator's "Connect Hardware Keyboard" setting.
 - **The guest blocks some folders.** macOS privacy protection stops SSH from reading the guest's Desktop, Documents and Downloads. wsm-sim works in `/tmp/wsm-sim`.
-- **Shared simulator.** Every session that drives the same simulator sees the same screen. Coordinate between agents and people before tapping.
+- **Shared simulator.** Every session that drives the same simulator sees the same screen. Coordinate between agents and people before tapping. `erase`, `biometric`, `privacy` and `settings` change the device for everyone.
+- **Face ID and Touch ID** use the Simulator's own notifications. `enroll` first, then `match` or `fail` while the app is asking.
 - **Never force-kill QEMU** to stop the VM. Quit it from WSM.
 
 ## License

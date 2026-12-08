@@ -47,7 +47,7 @@ Repository governance is defined in the private organization repository:
   (`wsm_sim/cli.py`), a stdio MCP server (`wsm_sim/mcp.py`), the host library
   (`wsm_sim/core.py`) and the guest agent (`wsm_sim/guest/simagent.js`), which
   runs in macOS through `osascript`.
-- Standard library only; Python 3.9 or later. Keep it dependency-free.
+- Standard library only; Python 3.10 or later. Keep it dependency-free.
 - Validate on a running WSM guest: `python -m wsm_sim doctor`, then `ui`,
   `screenshot`, and an MCP handshake (`python -m wsm_sim mcp`). Simulators may
   be shared with other sessions and hold real accounts: keep checks read-only,
