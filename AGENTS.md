@@ -43,6 +43,12 @@ Repository governance is defined in the private organization repository:
 
 ## This repository
 
+- **Branch exception (owner-approved on 2026-12-08):** this repository has one
+  environment, `main`, which is also the default branch. There are no `dev` or
+  `qa` branches, and the organization's `dev` and `qa` rulesets exclude it. Work
+  goes on a short-lived branch and lands on `main` by pull request. This
+  overrides the `dev` → `qa` → `main` workflow above for this repository only.
+
 - `wsm-sim` drives the iOS Simulator inside WSM's macOS VM over SSH: a CLI
   (`wsm_sim/cli.py`), a stdio MCP server (`wsm_sim/mcp.py`), the host library
   (`wsm_sim/core.py`) and the guest agent (`wsm_sim/guest/simagent.js`), which

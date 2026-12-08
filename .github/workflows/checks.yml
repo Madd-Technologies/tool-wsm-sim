@@ -1,11 +1,10 @@
 name: Checks
 
-# Pull requests and the promotion branches run the offline tests (about a minute).
-# dev only takes checked pull requests, so a push there doesn't run them again.
+# Pull requests and main run the offline tests (about a minute each).
 on:
   pull_request:
   push:
-    branches: [qa, main]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
