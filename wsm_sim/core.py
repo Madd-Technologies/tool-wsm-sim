@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Optional
 
 AGENT_SOURCE = Path(__file__).with_name("guest") / "simagent.js"
+NETSNIFF_SOURCE = Path(__file__).with_name("guest") / "netsniff.py"
+ACTIONS = {"tap", "tap-label", "double-tap", "long-press", "swipe", "type", "key", "home", "rotate", "shake"}
 SIMULATOR_BUNDLE = "com.apple.iphonesimulator"
 
 
@@ -51,6 +53,50 @@ def _ssh_exe() -> str:
         if own.exists():
             return str(own)
     return "ssh"
+
+
+def state_dir() -> Path:
+    """Where wsm-sim keeps host-side state (the action log the live view reads)."""
+    if os.environ.get("WSM_SIM_HOME"):
+        return Path(os.environ["WSM_SIM_HOME"])
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "wsm-sim"
+    return Path.home() / ".wsm-sim"
+
+
+def log_action(kind: str, **fields) -> None:
+    """Append an action to the shared log, so a live view in another process can show what is being done.
+    Typed text is never written, only its length."""
+    try:
+        d = state_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "actions.jsonl"
+        if f.exists() and f.stat().st_size > 200_000:
+            f.write_text("\n".join(f.read_text(encoding="utf-8").splitlines()[-200:]) + "\n", encoding="utf-8")
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": round(time.time(), 3), "kind": kind, **fields}) + "\n")
+    except OSError:
+        pass
+
+
+def describe_action(args: tuple, result: dict) -> dict:
+    """The fields the action log keeps for a guest agent command."""
+    cmd, rest = args[0], [str(a) for a in args[1:]]
+    num = lambda v: round(float(v), 1)
+    if cmd == "tap-label":
+        hit = result.get("tapped") or {}
+        return {"kind": "tap", "label": rest[0][:60], "x": hit.get("x"), "y": hit.get("y")}
+    if cmd == "tap":
+        return {"kind": "tap", "x": num(rest[0]), "y": num(rest[1])}
+    if cmd in ("double-tap", "long-press"):
+        return {"kind": cmd, "x": num(rest[0]), "y": num(rest[1])}
+    if cmd == "swipe":
+        return {"kind": "swipe", "x": num(rest[0]), "y": num(rest[1]), "x2": num(rest[2]), "y2": num(rest[3])}
+    if cmd == "type":
+        return {"kind": "type", "chars": len(rest[0]) if rest else 0}
+    if cmd in ("key", "rotate"):
+        return {"kind": cmd, "detail": rest[0] if rest else ""}
+    return {"kind": cmd}
 
 
 def _no_window() -> dict:
@@ -121,14 +167,17 @@ class Simulator:
     # ---------- guest agent ----------
 
     def agent_path(self) -> str:
-        if self._agent:
-            return self._agent
-        data = AGENT_SOURCE.read_bytes()
+        if not self._agent:
+            self._agent = self._guest_file(AGENT_SOURCE)
+        return self._agent
+
+    def _guest_file(self, source: Path) -> str:
+        """Copy a helper script to the guest once per version and return its path there."""
+        data = source.read_bytes()
         digest = hashlib.sha256(data).hexdigest()[:12]
-        remote = f"/tmp/wsm-sim/simagent-{digest}.js"
+        remote = f"/tmp/wsm-sim/{source.stem}-{digest}{source.suffix}"
         if self.g.run(f"test -f {remote} && echo yes || echo no").strip() != "yes":
             self.g.put(data, remote)
-        self._agent = remote
         return remote
 
     def agent(self, *args: str, scale: Optional[float] = None) -> dict:
@@ -142,6 +191,8 @@ class Simulator:
         if not out:
             raise SimError("no answer from the guest agent")
         result = json.loads(out[-1])
+        if args and args[0] in ACTIONS and result.get("ok"):
+            log_action(**describe_action(args, result))
         if not result.get("ok"):
             raise SimError(result.get("error", "failed") + (
                 ("; on screen: " + summarize_labels(result["candidates"])) if result.get("candidates") else ""))
@@ -262,6 +313,7 @@ class Simulator:
         out = self.g.run(f"{pre} xcrun simctl launch {fresh}{out_opts}{u} {shlex.quote(bundle)} "
                          + " ".join(shlex.quote(a) for a in args)).strip()
         pid = out.rsplit(":", 1)[-1].strip()
+        log_action("launch", detail=bundle)
         return {"bundle": bundle, "pid": int(pid) if pid.isdigit() else None, "captured": capture}
 
     def console(self, bundle: str, tail: int = 300) -> str:
@@ -272,6 +324,7 @@ class Simulator:
                           check=False).strip() or "(no output captured; launch with capture=True)"
 
     def terminate(self, bundle: str) -> None:
+        log_action("terminate", detail=bundle)
         self.g.run(f"xcrun simctl terminate {self.device()['udid']} {shlex.quote(bundle)}", check=False)
 
     def uninstall(self, bundle: str) -> None:
@@ -283,6 +336,7 @@ class Simulator:
         return sorted(k for k, v in data.items() if v.get("ApplicationType") == "User")
 
     def open_url(self, url: str) -> None:
+        log_action("open-url", detail=url.split("?", 1)[0][:80])
         self.g.run(f"xcrun simctl openurl {self.device()['udid']} {shlex.quote(url)}")
 
     def logs(self, bundle: str, seconds: int = 120, grep: Optional[str] = None) -> str:
@@ -705,6 +759,116 @@ class Simulator:
         return {"image": image, "frames": frames, "columns": columns, "rows": rows,
                 "times": [round(i * step, 2) for i in range(frames)], "video_bytes": len(mp4)}
 
+    # ---------- network ----------
+
+    NET_DIR = "/tmp/wsm-sim"
+
+    def _net_paths(self) -> tuple[str, str]:
+        return f"{self.NET_DIR}/net.jsonl", f"{self.NET_DIR}/net.err"
+
+    def _net_running(self) -> bool:
+        return self.g.run("pgrep -f 'netsniff-[0-9a-f]+[.]py' >/dev/null && echo y || true").strip() == "y"
+
+    def network_start(self, minutes: float = 15) -> dict:
+        """Start a passive log of the guest's network connections (the simulator's apps included): for each,
+        the host name, port, bytes each way, timing and the process. Nothing is routed or changed, and no
+        content is kept (only TLS server names, DNS answers and, for plain HTTP, method, path and status).
+        It stops by itself after `minutes` (at most 60), or on network_stop."""
+        minutes = min(max(float(minutes), 1), 60)
+        log, err = self._net_paths()
+        script = self._guest_file(NETSNIFF_SOURCE)
+        if self._net_running():
+            raise SimError("network capture is already running; use network_show or network_stop")
+        if self.g.run("sudo -n true 2>/dev/null && echo y || true").strip() != "y":
+            raise SimError("network capture needs passwordless sudo in the guest (to run tcpdump)")
+        iface = self.g.run("route -n get default 2>/dev/null | awk '/interface:/ {print $2}'", check=False).strip() or "en0"
+        self.g.run(f"mkdir -p {self.NET_DIR} && (nohup /usr/bin/python3 {script} {shlex.quote(iface)} {log} "
+                   f"{int(minutes * 60)} >{err} 2>&1 &)")
+        time.sleep(1.0)
+        if not self._net_running():
+            raise SimError("network capture did not start: " + (self.g.run(f"tail -5 {err}", check=False).strip() or "no error given"))
+        log_action("network", detail="capture on")
+        return {"capturing": True, "minutes": minutes, "interface": iface}
+
+    def network_log(self) -> list[dict]:
+        log, _ = self._net_paths()
+        out = self.g.run(f"cat {log} 2>/dev/null", check=False)
+        rows = []
+        for line in out.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        return rows
+
+    def network_show(self, app: Optional[str] = None, host: Optional[str] = None, bundle: Optional[str] = None) -> dict:
+        """Connections logged so far (each is written when it closes). app filters by process name, bundle by
+        an installed app's executable, host by a substring of the host name."""
+        if bundle:
+            app = self._executable(bundle)
+        return {"capturing": self._net_running(), "requests": filter_requests(self.network_log(), app, host)}
+
+    def network_stop(self) -> dict:
+        """Stop the capture and return every connection it saw, including those still open."""
+        self.g.run("pkill -TERM -f 'netsniff-[0-9a-f]+[.]py' 2>/dev/null; true", check=False)
+        for _ in range(20):
+            if not self._net_running():
+                break
+            time.sleep(0.25)
+        self.g.run("sudo -n pkill -f 'tcpdump -i [a-z0-9]+ -n -U -s 600' 2>/dev/null; true", check=False)
+        log_action("network", detail="capture off")
+        return {"capturing": False, "requests": self.network_log()}
+
+    # ---------- performance ----------
+
+    def _pid(self, bundle: str) -> tuple[str, int]:
+        exe = self._executable(bundle)
+        pid = self.g.run(f"pgrep -nf {shlex.quote('[.]app/' + exe + '$')} || true").strip()
+        if not pid.isdigit():
+            raise SimError(f"{bundle} is not running; launch it first")
+        return exe, int(pid)
+
+    def perf(self, bundle: str, seconds: float = 10, interval: float = 1.0) -> dict:
+        """Sample a running app's CPU use and memory for a few seconds. CPU comes from the process's CPU time
+        between samples (100% = one full core); memory is its resident size."""
+        exe, pid = self._pid(bundle)
+        n = max(2, int(float(seconds) / max(float(interval), 0.2)) + 1)
+        script = (f'for i in $(seq 1 {n}); do t=$(perl -MTime::HiRes=time -e \'printf "%.3f", time\'); '
+                  f'l=$(ps -o rss=,time= -p {pid}) || break; echo "$t $l"; if [ $i -lt {n} ]; then sleep {float(interval)}; fi; done')
+        out = self.g.run(script, timeout=int(seconds) + 60)
+        samples = parse_perf(out)
+        if len(samples) < 2:
+            raise SimError(f"{bundle} stopped while being measured")
+        return {"bundle": bundle, "pid": pid, **summarize_perf(samples)}
+
+    def launch_time(self, bundle: str, runs: int = 3, timeout: float = 20) -> dict:
+        """Restart the app `runs` times and time each launch from screenshots: when the screen first changes
+        (the app's first frame) and when it stops changing (ready). Accurate to about the 0.3 s between
+        screenshots. It restarts the app, so don't use it while someone else is using that app."""
+        u = self.device()["udid"]
+        d = self.NET_DIR
+        tries = max(4, int(float(timeout) / 0.25))
+        q = shlex.quote(bundle)
+        now = "perl -MTime::HiRes=time -e 'printf \"%.3f\", time'"
+        script = (
+            f'mkdir -p {d}; xcrun simctl terminate {u} {q} >/dev/null 2>&1; sleep 1.5; '
+            f'xcrun simctl io {u} screenshot {d}/lt.png >/dev/null 2>&1; base=$(md5 -q {d}/lt.png); '
+            f't0=$({now}); xcrun simctl launch {u} {q} >/dev/null || exit 3; first=""; prev=""; pt=""; '
+            f'for i in $(seq 1 {tries}); do xcrun simctl io {u} screenshot {d}/lt.png >/dev/null 2>&1; t=$({now}); '
+            f'h=$(md5 -q {d}/lt.png); if [ -z "$first" ] && [ "$h" != "$base" ]; then first=$t; fi; '
+            f'if [ -n "$first" ] && [ "$h" = "$prev" ]; then echo "$t0 $first $pt"; exit 0; fi; prev=$h; pt=$t; done; '
+            f'echo "$t0 ${{first:-none}} none"'
+        )
+        results = []
+        for _ in range(min(max(int(runs), 1), 10)):
+            parts = self.g.run(script, timeout=int(timeout) + 60).split()
+            t0 = float(parts[0])
+            first = None if parts[1] == "none" else round(float(parts[1]) - t0, 2)
+            ready = None if parts[2] == "none" else round(float(parts[2]) - t0, 2)
+            results.append({"first_frame": first, "ready": ready})
+        log_action("launch", detail=f"{bundle} timed x{len(results)}")
+        return {"bundle": bundle, "runs": results, **summarize_launches(results)}
+
     # ---------- app data and diagnostics ----------
 
     def container(self, bundle: str, kind: str = "data") -> str:
@@ -849,6 +1013,88 @@ def burst_command(exe: str, src: str, out: str, seconds: float, frames: int, col
           f"trim=start={offset:.2f},setpts=PTS-STARTPTS,scale={int(width)}:-2,"
           f"tile={columns}x{rows}:padding=6:margin=6:color=white,format=yuvj420p")
     return [exe, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vf", vf, "-frames:v", "1", "-q:v", "4", out]
+
+
+def filter_requests(rows: list[dict], app: Optional[str] = None, host: Optional[str] = None) -> list[dict]:
+    a, h = (app or "").lower(), (host or "").lower()
+    return [r for r in rows if (not a or a in (r.get("app") or "").lower()) and (not h or h in (r.get("host") or "").lower())]
+
+
+def _size(n: int) -> str:
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{n / 1024:.1f} KB" if n >= 1024 else f"{n} B"
+
+
+def format_requests(rows: list[dict], limit: int = 60) -> str:
+    """The proxy's log as a per-host summary, then the latest requests, newest last."""
+    if not rows:
+        return "no connections logged yet (each one is written when it closes; network_stop adds those still open)"
+    hosts: dict[str, dict] = {}
+    for r in rows:
+        k = f"{r.get('host')}:{r.get('port')}"
+        e = hosts.setdefault(k, {"n": 0, "up": 0, "down": 0, "errors": 0, "ms": 0, "apps": set()})
+        e["n"] += 1
+        e["up"] += r.get("up", 0)
+        e["down"] += r.get("down", 0)
+        e["ms"] += r.get("ms", 0)
+        e["errors"] += 1 if r.get("error") or (r.get("status") or 0) >= 400 else 0
+        if r.get("app"):
+            e["apps"].add(r["app"])
+    lines = [f"{len(rows)} connection(s) to {len(hosts)} host(s)", "", "host                                         conns  sent      received  errors  apps"]
+    for k, e in sorted(hosts.items(), key=lambda kv: -kv[1]["n"]):
+        lines.append(f"{k[:44]:44} {e['n']:5}  {_size(e['up']):9} {_size(e['down']):9} {e['errors']:6}  {', '.join(sorted(e['apps']))[:40]}")
+    lines += ["", "latest (when it started, how long it lasted):"]
+    for r in rows[-limit:]:
+        proto, port = r.get("proto") or r.get("scheme") or "tcp", r.get("port")
+        std = {"https": 443, "quic": 443, "http": 80}.get(proto)
+        what = (f"{r['method']} " if r.get("method") else "") + f"{proto}://{r.get('host')}" \
+            + (f":{port}" if port and port != std else "") + (r.get("path") or "")
+        tail = f" -> {r['status']}" if r.get("status") is not None else ""
+        tail += f" ERROR {r['error']}" if r.get("error") else ""
+        tail += " (still open)" if r.get("open") else ""
+        lines.append(f"{r.get('t', 0):8.2f}s {r.get('ms', 0):6} ms  {(r.get('app') or '?')[:26]:26} "
+                     f"{_size(r.get('up', 0)):>8} up {_size(r.get('down', 0)):>8} down  {what[:80]}{tail}")
+    return "\n".join(lines)
+
+
+def _cpu_seconds(t: str) -> float:
+    total = 0.0
+    for part in t.split(":"):
+        total = total * 60 + float(part)
+    return total
+
+
+def parse_perf(out: str) -> list[tuple[float, int, float]]:
+    """Lines of `<epoch> <rss KB> <cpu time>` into (time, rss KB, cpu seconds)."""
+    rows = []
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) == 3:
+            try:
+                rows.append((float(p[0]), int(p[1]), _cpu_seconds(p[2])))
+            except ValueError:
+                pass
+    return rows
+
+
+def summarize_perf(samples: list[tuple[float, int, float]]) -> dict:
+    cpu = []
+    for (t1, _, c1), (t2, _, c2) in zip(samples, samples[1:]):
+        if t2 > t1:
+            cpu.append(round(max(c2 - c1, 0) / (t2 - t1) * 100, 1))
+    mem = [r / 1024 for _, r, _ in samples]
+    return {"seconds": round(samples[-1][0] - samples[0][0], 2), "samples": len(samples),
+            "cpu_percent": {"avg": round(sum(cpu) / len(cpu), 1), "max": max(cpu)},
+            "memory_mb": {"start": round(mem[0], 1), "end": round(mem[-1], 1), "max": round(max(mem), 1)},
+            "cpu_series": cpu}
+
+
+def summarize_launches(results: list[dict]) -> dict:
+    def median(v: list[float]) -> Optional[float]:
+        v = sorted(x for x in v if x is not None)
+        return None if not v else v[len(v) // 2] if len(v) % 2 else round((v[len(v) // 2 - 1] + v[len(v) // 2]) / 2, 2)
+    return {"first_frame_median": median([r["first_frame"] for r in results]),
+            "ready_median": median([r["ready"] for r in results]),
+            "never_settled": sum(1 for r in results if r["ready"] is None)}
 
 
 def summarize_labels(labels: list[str], limit: int = 25, width: int = 60) -> str:

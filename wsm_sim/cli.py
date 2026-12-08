@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import Config, SimError, Simulator, format_timeline, format_ui
+from .core import Config, SimError, Simulator, format_timeline, format_requests, filter_requests, format_ui
 from .flow import load_flow, run_flow
 
 KEYS_HELP = "return, escape, delete, tab, space, up, down, left, right, home, end, pageup, pagedown, or a combo like cmd+a"
@@ -85,6 +85,27 @@ def build_parser() -> argparse.ArgumentParser:
     bu.add_argument("--columns", type=int, default=4)
     bu.add_argument("--width", type=int, default=260, help="width of each frame in pixels")
     bu.add_argument("--tap", metavar="LABEL", help="tap this once recording starts")
+
+    # network, speed, live view
+    ne = cmd("network", "log the simulator's network connections through a proxy in the guest (hosts and sizes, no content)")
+    ne.add_argument("action", choices=["start", "show", "stop"])
+    ne.add_argument("--minutes", type=float, default=15, help="start: stop by itself after this long (max 60)")
+    ne.add_argument("--app", help="show/stop: only this process name")
+    ne.add_argument("--bundle", help="show/stop: only this installed app")
+    ne.add_argument("--host", help="show/stop: only hosts containing this")
+    pf = cmd("perf", "sample a running app's CPU and memory")
+    pf.add_argument("bundle")
+    pf.add_argument("--seconds", type=float, default=10)
+    pf.add_argument("--interval", type=float, default=1.0)
+    lt = cmd("launch-time", "restart an app a few times and time its first frame and when it is ready")
+    lt.add_argument("bundle")
+    lt.add_argument("--runs", type=int, default=3)
+    lt.add_argument("--timeout", type=float, default=20)
+    lv = cmd("live", "serve a live view of the screen and actions at http://127.0.0.1:PORT/ until Ctrl+C")
+    lv.add_argument("--port", type=int, default=8765)
+    lv.add_argument("--fps", type=float, default=3)
+    lv.add_argument("--width", type=int, default=420)
+    lv.add_argument("--open", action="store_true", help="open it in the default browser")
 
     # touch and keys
     t = cmd("tap", "tap an element by label, or a point with --x/--y")
@@ -225,6 +246,49 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         r["saved"] = str(Path(args.output).resolve())
         return r if args.json else (f'{r["frames"]} frames ({r["columns"]}x{r["rows"]}, left to right) at '
                                     + ", ".join(f"{t}s" for t in r["times"]) + f': {r["saved"]}')
+    if c == "network":
+        if args.action == "start":
+            r = sim.network_start(args.minutes)
+            return r if args.json else (f"logging connections on {r['interface']} for up to {r['minutes']:g} min; "
+                                        "wsm-sim network show / stop")
+        if args.action == "show":
+            r = sim.network_show(args.app, args.host, args.bundle)
+            rows = r["requests"]
+        else:
+            app = sim._executable(args.bundle) if args.bundle else args.app
+            r = sim.network_stop()
+            rows = filter_requests(r["requests"], app, args.host)
+        if args.json:
+            return rows
+        note = "" if args.action == "stop" else ("still capturing" if r["capturing"] else "capture has stopped")
+        return format_requests(rows) + (f"\n({note})" if note else "")
+    if c == "perf":
+        r = sim.perf(args.bundle, args.seconds, args.interval)
+        return r if args.json else (f"{args.bundle} over {r['seconds']} s: CPU avg {r['cpu_percent']['avg']}% "
+                                    f"max {r['cpu_percent']['max']}% (100% = one core); memory {r['memory_mb']['start']} -> "
+                                    f"{r['memory_mb']['end']} MB, max {r['memory_mb']['max']} MB")
+    if c == "launch-time":
+        r = sim.launch_time(args.bundle, args.runs, args.timeout)
+        if args.json:
+            return r
+        runs = "; ".join(f"first frame {x['first_frame']} s, "
+                         + (f"ready {x['ready']} s" if x["ready"] is not None else "never settled") for x in r["runs"])
+        return (f"{args.bundle}: median first frame {r['first_frame_median']} s, ready {r['ready_median']} s "
+                f"(from screenshots, about 0.3 s resolution). Runs: {runs}")
+    if c == "live":
+        from .live import LiveServer
+        server = LiveServer(sim, args.port, args.fps, args.width)
+        print(f"live view at {server.url} (Ctrl+C to stop)", flush=True)
+        if args.open:
+            import webbrowser
+            webbrowser.open(server.url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
+        return "stopped"
     if c == "tap":
         if args.double:
             return sim.double_tap(args.label, args.x, args.y, args.index)
