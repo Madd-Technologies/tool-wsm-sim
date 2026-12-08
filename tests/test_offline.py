@@ -1,12 +1,16 @@
 """Tests that need no VM: formatting, the accessibility audit, flows, the MCP protocol and the CLI parser."""
 
 import json
+import os
+import tempfile
 import unittest
+import urllib.request
 
 from wsm_sim import flow
 from wsm_sim.cli import build_parser
-from wsm_sim.core import (SimError, Simulator, audit_elements, burst_command, diff_samples, format_timeline,
-                          format_ui, summarize_labels)
+from wsm_sim.core import (SimError, Simulator, audit_elements, burst_command, describe_action, diff_samples,
+                          filter_requests, format_requests, format_timeline, format_ui, log_action, parse_perf,
+                          summarize_labels, summarize_launches, summarize_perf)
 from wsm_sim.mcp import TOOLS, Server
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
@@ -14,6 +18,13 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") +
 
 def el(role, label, x=100, y=100, w=150, h=150, actions=("AXPress",)):
     return {"role": role, "label": label, "x": x, "y": y, "w": w, "h": h, "actions": list(actions)}
+
+
+NET_ROWS = [
+    {"t": 0.5, "app": "MyApp", "proto": "https", "host": "api.example.com", "port": 443, "ms": 120, "up": 900, "down": 4200},
+    {"t": 1.0, "app": "MyApp", "method": "GET", "proto": "http", "host": "cdn.example.com", "port": 80, "path": "/a.png", "status": 404, "ms": 30, "up": 200, "down": 300},
+    {"t": 1.2, "app": "nsurlsessiond", "proto": "https", "host": "apple.com", "open": True, "port": 443, "ms": 50, "up": 10, "down": 10, "error": "timeout"},
+]
 
 
 class FakeSim:
@@ -41,6 +52,21 @@ class FakeSim:
 
     def assert_visible(self, label, timeout=0):
         return self.wait_for(label, timeout)
+
+    def network_start(self, minutes=15):
+        return {"interface": "en0", "minutes": minutes}
+
+    def network_show(self, *a):
+        return {"capturing": True, "requests": NET_ROWS}
+
+    def network_stop(self):
+        return {"capturing": False, "requests": NET_ROWS}
+
+    def screen(self):
+        return {"pixels": {"w": 1206, "h": 2622}}
+
+    def device(self, want=None):
+        return {"name": "iPhone 17 Pro", "udid": "U"}
 
     def assert_not_visible(self, label, timeout=0):
         if self._labels(label):
@@ -171,6 +197,119 @@ class Flows(unittest.TestCase):
         self.assertNotIn("tap", [c[0] for c in sim.calls])
 
 
+class NetworkPerfLive(unittest.TestCase):
+    def test_filter_and_format_requests(self):
+        self.assertEqual(len(filter_requests(NET_ROWS, app="myapp")), 2)
+        self.assertEqual(len(filter_requests(NET_ROWS, host="apple")), 1)
+        text = format_requests(NET_ROWS)
+        self.assertIn("3 connection(s) to 3 host(s)", text)
+        self.assertIn("GET http://cdn.example.com/a.png -> 404", text)
+        self.assertIn("ERROR timeout", text)
+        self.assertIn("(still open)", text)
+        self.assertIn("no connections logged", format_requests([]))
+
+    def test_perf_summary(self):
+        rows = parse_perf("100.0 102400 0:01.00\n101.0 103424 0:01.50\n102.0 104448 0:02.50\nbad line\n")
+        self.assertEqual(len(rows), 3)
+        r = summarize_perf(rows)
+        self.assertEqual(r["cpu_series"], [50.0, 100.0])
+        self.assertEqual(r["cpu_percent"], {"avg": 75.0, "max": 100.0})
+        self.assertEqual(r["memory_mb"], {"start": 100.0, "end": 102.0, "max": 102.0})
+        self.assertEqual(parse_perf("1.0 10 1:02:03.50")[0][2], 3723.5)
+
+    def test_launch_summary(self):
+        r = summarize_launches([{"first_frame": 0.4, "ready": 1.2}, {"first_frame": 0.6, "ready": None},
+                                {"first_frame": 0.5, "ready": 1.6}])
+        self.assertEqual(r, {"first_frame_median": 0.5, "ready_median": 1.4, "never_settled": 1})
+
+    def test_action_log_never_keeps_typed_text(self):
+        self.assertEqual(describe_action(("type", "secret"), {"ok": True}), {"kind": "type", "chars": 6})
+        self.assertEqual(describe_action(("tap-label", "OK", "0"), {"ok": True, "tapped": {"x": 5, "y": 6}}),
+                         {"kind": "tap", "label": "OK", "x": 5, "y": 6})
+        self.assertEqual(describe_action(("swipe", "1", "2", "3", "4", "300"), {})["x2"], 3.0)
+
+    def test_live_page_and_actions(self):
+        from wsm_sim.live import LiveServer
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("WSM_SIM_HOME")
+            os.environ["WSM_SIM_HOME"] = tmp
+            try:
+                log_action("tap", label="OK", x=10, y=20)
+                srv = LiveServer(FakeSim(), port=0).start()
+                try:
+                    page = urllib.request.urlopen(srv.url, timeout=5).read().decode()
+                    self.assertIn("wsm-sim live", page)
+                    data = json.loads(urllib.request.urlopen(srv.url + "actions", timeout=5).read())
+                    self.assertEqual(data["actions"][-1]["label"], "OK")
+                    self.assertEqual(data["info"]["pw"], 1206)
+                finally:
+                    srv.stop()
+            finally:
+                if old is None:
+                    os.environ.pop("WSM_SIM_HOME", None)
+                else:
+                    os.environ["WSM_SIM_HOME"] = old
+
+
+class GuestSniffer(unittest.TestCase):
+    """The guest's packet parser: server names from TLS, names from DNS, plain HTTP lines."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        from pathlib import Path
+        import wsm_sim
+        path = Path(wsm_sim.__file__).with_name("guest") / "netsniff.py"
+        spec = importlib.util.spec_from_file_location("netsniff", path)
+        cls.ns = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.ns)
+
+    def test_sni(self):
+        import struct
+        name = b"api.example.com"
+        ext = struct.pack("!HHHBH", 0, len(name) + 5, len(name) + 3, 0, len(name)) + name
+        body = b"\x03\x03" + b"\x00" * 32 + b"\x00" + struct.pack("!H", 2) + b"\x13\x01" + b"\x01\x00" \
+            + struct.pack("!H", len(ext)) + ext
+        hello = b"\x01" + len(body).to_bytes(3, "big") + body
+        record = b"\x16\x03\x01" + struct.pack("!H", len(hello)) + hello
+        self.assertEqual(self.ns.sni(record), "api.example.com")
+        self.assertIsNone(self.ns.sni(b"GET / HTTP/1.1\r\n"))
+
+    def test_dns_answer(self):
+        import struct
+        q = b"\x03www\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+        a = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([93, 184, 216, 34])
+        msg = struct.pack("!HHHHHH", 1, 0x8180, 1, 1, 0, 0) + q + a
+        self.ns.dns_names(msg)
+        self.assertEqual(self.ns.names["93.184.216.34"], "www.example.com")
+
+    def test_plain_http_connection(self):
+        import struct
+        ns = self.ns
+        ns.local_ips.clear()
+        ns.local_ips.add("10.0.2.15")
+        ns.conns.clear()
+        out = []
+        ns.write = lambda e: out.append(e)
+
+        def pkt(src, dst, sport, dport, flags, payload=b""):
+            tcp = struct.pack("!HHIIBBHHH", sport, dport, 0, 0, 5 << 4, flags, 65535, 0, 0) + payload
+            ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, bytes(src), bytes(dst)) + tcp
+            return b"\x00" * 12 + b"\x08\x00" + ip
+
+        me, them = [10, 0, 2, 15], [93, 184, 216, 34]
+        ns.packet(1.0, pkt(me, them, 50000, 80, 0x02))
+        ns.packet(1.1, pkt(me, them, 50000, 80, 0x18, b"GET /a.png?token=x HTTP/1.1\r\nHost: cdn.example.com\r\n\r\n"))
+        ns.packet(1.3, pkt(them, me, 80, 50000, 0x18, b"HTTP/1.1 404 Not Found\r\n\r\n"))
+        ns.packet(1.4, pkt(me, them, 50000, 80, 0x11))
+        ns.packet(1.5, pkt(them, me, 80, 50000, 0x11))
+        self.assertEqual(len(out), 1)
+        e = out[0]
+        self.assertEqual((e["host"], e["method"], e["path"], e["status"]), ("cdn.example.com", "GET", "/a.png", 404))
+        self.assertGreater(e["up"], 0)
+        self.assertGreater(e["down"], 0)
+
+
 class Mcp(unittest.TestCase):
     def setUp(self):
         self.sim = FakeSim([el("Button", "OK")])
@@ -202,7 +341,9 @@ class Mcp(unittest.TestCase):
                 "sim_clipboard": {"text": "x"}, "sim_add_media": {"path": "p"}, "sim_record": {"action": "start"},
                 "sim_app_data": {"bundle": "b", "what": "container"}, "sim_erase": {"confirm": True},
                 "sim_run_flow": {"steps": [{"assert": "OK"}]}, "sim_screenshot": {"full": True},
-                "sim_settle": {}, "sim_watch": {}, "sim_burst": {}}
+                "sim_settle": {}, "sim_watch": {}, "sim_burst": {},
+                "sim_network": {"action": "show", "host": "example"}, "sim_perf": {"bundle": "b"},
+                "sim_launch_time": {"bundle": "b"}, "sim_live": {"action": "stop"}}
         for t in TOOLS:
             r = self.rpc("tools/call", {"name": t["name"], "arguments": args.get(t["name"], {})})["result"]
             self.assertFalse(r["isError"], (t["name"], r))

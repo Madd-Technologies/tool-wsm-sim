@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__
-from .core import Config, SimError, Simulator, format_timeline, format_ui
+from .core import Config, SimError, Simulator, filter_requests, format_requests, format_timeline, format_ui
 from .flow import ACTIONS, run_flow
 
 PROTOCOL = "2025-06-18"
@@ -53,6 +53,10 @@ TOOLS: list[dict] = [
     {"name": "sim_settle", "description": "Wait until the screen stops changing (two identical screenshots in a row), then return that screenshot. Use after an action instead of guessing a sleep, so a check never judges a half-finished transition. Says whether it settled; a spinner or video never does.", "inputSchema": _obj({"timeout": N, "max_width": {**I, "description": "default 600"}})},
     {"name": "sim_watch", "description": "Watch the screen for a few seconds and get a text timeline of what appeared and disappeared, and when (toasts, spinners, errors, banners that vanish too fast for a screenshot). With tap, presses that label after the first sample to see what the tap does. Cheap: text only.", "inputSchema": _obj({"seconds": N, "interval_ms": I, "tap": S})},
     {"name": "sim_burst", "description": "Record a few seconds at full frame rate and get one contact-sheet image of evenly spaced frames (left to right, top to bottom) with their times, to judge animations, transitions, layout jumps and flicker. With tap, presses that label once recording starts. Needs ffmpeg on the host.", "inputSchema": _obj({"seconds": N, "frames": I, "columns": I, "width": I, "tap": S})},
+    {"name": "sim_network", "description": "See the app's network traffic. start logs the guest's connections passively (nothing is routed or changed; it stops by itself after minutes, default 15); show lists the connections closed so far with host, bytes, duration and which process made them, per host and newest last; stop ends it and adds those still open. No content is kept: host names come from TLS server names and DNS answers; plain HTTP adds method, path and status. Filter with bundle, app or host. Use it to tell a broken screen from a failed or missing API call.", "inputSchema": _obj({"action": _enum("start", "show", "stop"), "minutes": N, "bundle": S, "app": S, "host": S}, ["action"])},
+    {"name": "sim_perf", "description": "Sample a running app's CPU (100% = one core) and memory for a few seconds, e.g. while a flow or sim_scroll runs in between, to catch a busy loop, a leak or a slow screen.", "inputSchema": _obj({"bundle": S, "seconds": N, "interval": N}, ["bundle"])},
+    {"name": "sim_launch_time", "description": "Restart an app a few times and time each launch from screenshots: first frame and ready (screen stopped changing), with medians. Restarts the app, so not while someone else is using it.", "inputSchema": _obj({"bundle": S, "runs": I, "timeout": N}, ["bundle"])},
+    {"name": "sim_live", "description": "Start (or stop) a live view for the person: a page on this computer showing the device screen a few times a second and each action as it happens, taps drawn where they land. Returns the URL to give them. Frames are only taken while the page is open.", "inputSchema": _obj({"action": _enum("start", "stop"), "port": I, "fps": N, "width": I})},
     {"name": "sim_ui", "description": "The screen's elements: centre point, role, label and actions, as a compact table (format=json for JSON). Prefer this to a screenshot for finding what to tap. all=true adds controls with no label; text/role filter. Elements scrolled off screen are left out. " + COORDS, "inputSchema": _obj({"all": B, "text": S, "role": S, "format": _enum("text", "json")})},
     {"name": "sim_tap", "description": "Tap an element by its label (exact match first, then substring; role and index narrow it; exact=true forbids substring matches), or a point x,y. kind=double or long (ms) for double-tap and long-press. " + COORDS, "inputSchema": _obj({"label": S, "x": N, "y": N, "index": I, "role": S, "exact": B, "kind": _enum("single", "double", "long"), "ms": I, "observe": OBSERVE})},
     {"name": "sim_swipe", "description": "Drag from (x1, y1) to (x2, y2) over ms milliseconds (edge swipes, pull to refresh, sliders, reordering). " + COORDS, "inputSchema": _obj({"x1": N, "y1": N, "x2": N, "y2": N, "ms": I, "observe": OBSERVE}, ["x1", "y1", "x2", "y2"])},
@@ -86,6 +90,7 @@ def _image(data: bytes, mime: str) -> dict:
 class Server:
     def __init__(self, config: Optional[Config] = None, sim: Optional[Simulator] = None):
         self.sim = sim or Simulator(config)
+        self.live = None
 
     def _observe(self, a: dict, result: Any) -> list[dict]:
         out = [_text(result)]
@@ -253,6 +258,8 @@ class Server:
             "sim_add_media": lambda: s.add_media(a["path"]),
             "sim_record": lambda: self._record(a),
             "sim_app_data": lambda: self._app_data(a),
+            "sim_perf": lambda: s.perf(a["bundle"], float(a.get("seconds") or 10), float(a.get("interval") or 1)),
+            "sim_launch_time": lambda: s.launch_time(a["bundle"], int(a.get("runs") or 3), float(a.get("timeout") or 20)),
             "sim_audit": lambda: s.audit() or "no issues found on this screen",
             "sim_erase": lambda: s.erase(bool(a.get("confirm"))) or "erased",
         }
@@ -264,6 +271,10 @@ class Server:
             return self._settle(a)
         if name == "sim_burst":
             return self._burst(a)
+        if name == "sim_network":
+            return [_text(self._network(a))]
+        if name == "sim_live":
+            return [_text(self._live(a))]
         if name == "sim_watch":
             return [_text(format_timeline(s.watch(float(a.get("seconds") or 3), int(a.get("interval_ms") or 250), a.get("tap"))))]
         if name in acting:
@@ -271,6 +282,31 @@ class Server:
         if name in plain:
             return [_text(plain[name]())]
         raise SimError(f"unknown tool {name}")
+
+    def _network(self, a: dict) -> str:
+        s, act = self.sim, a["action"]
+        if act == "start":
+            r = s.network_start(float(a.get("minutes") or 15))
+            return (f"Logging connections on {r['interface']} for up to {r['minutes']:g} minutes. "
+                    "Use the app, then sim_network show or stop.")
+        app = s._executable(a["bundle"]) if a.get("bundle") else a.get("app")
+        r = s.network_show() if act == "show" else s.network_stop()
+        rows = filter_requests(r["requests"], app, a.get("host"))
+        note = "" if act == "stop" else ("still capturing" if r["capturing"] else "capture has stopped")
+        return format_requests(rows) + (f"\n({note})" if note else "")
+
+    def _live(self, a: dict) -> str:
+        if a.get("action") == "stop":
+            if self.live:
+                self.live.stop()
+                self.live = None
+                return "live view stopped"
+            return "no live view running"
+        if self.live:
+            return f"live view already running at {self.live.url}"
+        from .live import LiveServer
+        self.live = LiveServer(self.sim, int(a.get("port") or 8765), float(a.get("fps") or 3), int(a.get("width") or 420)).start()
+        return f"Live view at {self.live.url} : give this link to the person to watch in a browser."
 
     def handle(self, msg: dict) -> Optional[dict]:
         method, mid = msg.get("method"), msg.get("id")
@@ -284,7 +320,7 @@ class Server:
                 "serverInfo": {"name": "wsm-sim", "version": __version__},
                 "instructions": "Drives the iOS Simulator in a WSM macOS VM. Start with sim_doctor. Use sim_ui to read the "
                 "screen and sim_tap with a label to press things (pass observe=true to get the next screen back); "
-                "sim_settle before judging a screen, sim_watch to catch things that flash by, sim_burst to see motion; "
+                "sim_settle before judging a screen, sim_watch to catch things that flash by, sim_burst to see motion; sim_network to see the app's connections, sim_perf and sim_launch_time for speed, sim_live to give the person a live view; "
                 "sim_screenshot to check how it looks; sim_settings, sim_privacy, sim_push and sim_biometric to set up "
                 "states; sim_run_flow for repeatable multi-step tests. The simulator may be shared and signed in to "
                 "real accounts: never send, buy or delete anything unless the user asked. " + COORDS,
