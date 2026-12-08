@@ -8,13 +8,20 @@
 // screenshot and tap it.
 //
 // Commands:
-//   ui                          list the device screen's elements
-//   tap-label <text> [index]    press the element whose label contains <text>
+//   screen                      the device screen's frame only (cheap)
+//   ui [all]                    list the device screen's elements; "all" adds unlabelled controls
+//   tap-label <text> [index] [role] [exact]
+//                               press the element whose label matches <text>
 //   tap <x> <y>                 click at a screenshot pixel
+//   double-tap <x> <y>
+//   long-press <x> <y> [ms]
 //   swipe <x1> <y1> <x2> <y2> [ms]
 //   type <text>                 type text into the focused field
-//   key <name>                  return | escape | delete | tab | space | up | down | left | right
+//   key <combo>                 a key name or combo: return, escape, delete, tab, space, arrows,
+//                               or e.g. cmd+a, cmd+shift+h
 //   home                        press the device's Home button
+//   rotate <left|right>         rotate the device
+//   shake                       shake gesture
 //
 // The process that runs it (for SSH, /usr/libexec/sshd-keygen-wrapper) needs
 // Accessibility access in System Settings > Privacy & Security.
@@ -23,7 +30,12 @@ ObjC.import("ApplicationServices");
 ObjC.import("AppKit");
 ObjC.import("CoreGraphics");
 
-const KEYS = { return: 36, escape: 53, delete: 51, tab: 48, space: 49, left: 123, right: 124, down: 125, up: 126 };
+const KEYS = {
+  return: 36, enter: 36, escape: 53, esc: 53, delete: 51, backspace: 51, forwarddelete: 117, tab: 48, space: 49,
+  left: 123, right: 124, down: 125, up: 126, home: 115, end: 119, pageup: 116, pagedown: 121,
+};
+const MODS = { cmd: "command down", command: "command down", shift: "shift down", ctrl: "control down",
+  control: "control down", alt: "option down", option: "option down" };
 
 function run(argv) {
   try {
@@ -44,53 +56,93 @@ function main(argv) {
   }
   const sim = simulator();
   const screen = deviceScreen(sim);
-  if (cmd === "ui") return { ok: true, screen: screen.info, elements: listElements(screen) };
-  if (cmd === "tap") {
-    const p = toScreen(screen, +argv[1], +argv[2]);
-    click(sim, p.x, p.y);
-    return { ok: true, tapped: { x: +argv[1], y: +argv[2] } };
-  }
-  if (cmd === "tap-label") {
-    const needle = String(argv[1] || "").toLowerCase();
-    const index = argv[2] ? +argv[2] : 0;
-    const all = listElements(screen, true);
-    const exact = all.filter((e) => e.label.toLowerCase() === needle);
-    const hits = exact.length ? exact : all.filter((e) => e.label.toLowerCase().includes(needle));
-    const hit = hits[index];
-    if (!hit) return { ok: false, error: `no element matches "${argv[1]}"`, candidates: all.map((e) => e.label).slice(0, 60) };
-    let how = "click";
-    if (hit.actions.includes("AXPress") && $.AXUIElementPerformAction(hit.ref, $("AXPress")) === 0) how = "press";
-    else {
-      const p = toScreen(screen, hit.x, hit.y);
-      click(sim, p.x, p.y);
+  const px = (i) => toScreen(screen, +argv[i], +argv[i + 1]);
+  switch (cmd) {
+    case "screen":
+      return { ok: true, screen: screen.info };
+    case "ui":
+      return { ok: true, screen: screen.info, elements: listElements(screen, false, argv[1] === "all") };
+    case "tap": {
+      const p = px(1);
+      click(sim, p.x, p.y, 1);
+      return { ok: true, tapped: { x: +argv[1], y: +argv[2] } };
     }
-    delete hit.ref;
-    return { ok: true, tapped: hit, how, matches: hits.length };
-  }
-  if (cmd === "swipe") {
-    const a = toScreen(screen, +argv[1], +argv[2]);
-    const b = toScreen(screen, +argv[3], +argv[4]);
-    drag(sim, a, b, argv[5] ? +argv[5] : 300);
-    return { ok: true };
-  }
-  if (cmd === "type") {
-    activate(sim);
-    Application("System Events").keystroke(String(argv[1] || ""));
-    return { ok: true };
-  }
-  if (cmd === "key") {
-    const code = KEYS[argv[1]];
-    if (code == null) throw new Error("unknown key " + argv[1]);
-    activate(sim);
-    Application("System Events").keyCode(code);
-    return { ok: true };
-  }
-  if (cmd === "home") {
-    activate(sim);
-    Application("System Events").keystroke("h", { using: ["command down", "shift down"] });
-    return { ok: true };
+    case "double-tap": {
+      const p = px(1);
+      click(sim, p.x, p.y, 1);
+      delay(0.06);
+      click(sim, p.x, p.y, 2);
+      return { ok: true };
+    }
+    case "long-press": {
+      const p = px(1);
+      activate(sim);
+      post($.kCGEventMouseMoved, p.x, p.y);
+      post($.kCGEventLeftMouseDown, p.x, p.y);
+      delay((argv[3] ? +argv[3] : 800) / 1000);
+      post($.kCGEventLeftMouseUp, p.x, p.y);
+      return { ok: true };
+    }
+    case "tap-label": {
+      const needle = String(argv[1] || "").toLowerCase();
+      const index = argv[2] ? +argv[2] : 0;
+      const role = argv[3] ? String(argv[3]).toLowerCase() : "";
+      const exactOnly = argv[4] === "exact";
+      const all = listElements(screen, true).filter((e) => !role || e.role.toLowerCase() === role);
+      const exact = all.filter((e) => e.label.toLowerCase() === needle);
+      const hits = exact.length || exactOnly ? exact : all.filter((e) => e.label.toLowerCase().includes(needle));
+      const hit = hits[index];
+      if (!hit) return { ok: false, error: `no element matches "${argv[1]}"`, candidates: all.map((e) => e.label).slice(0, 60) };
+      let how = "click";
+      if (hit.actions.includes("AXPress") && $.AXUIElementPerformAction(hit.ref, $("AXPress")) === 0) how = "press";
+      else {
+        const p = toScreen(screen, hit.x, hit.y);
+        click(sim, p.x, p.y, 1);
+      }
+      delete hit.ref;
+      return { ok: true, tapped: hit, how, matches: hits.length };
+    }
+    case "swipe": {
+      drag(sim, px(1), px(3), argv[5] ? +argv[5] : 300);
+      return { ok: true };
+    }
+    case "type":
+      activate(sim);
+      Application("System Events").keystroke(String(argv[1] || ""));
+      return { ok: true };
+    case "key":
+      activate(sim);
+      pressCombo(String(argv[1] || ""));
+      return { ok: true };
+    case "home":
+      activate(sim);
+      pressCombo("cmd+shift+h");
+      return { ok: true };
+    case "rotate":
+      activate(sim);
+      pressCombo(argv[1] === "left" ? "cmd+left" : "cmd+right");
+      return { ok: true };
+    case "shake":
+      activate(sim);
+      pressCombo("ctrl+cmd+z");
+      return { ok: true };
   }
   throw new Error("unknown command " + cmd);
+}
+
+function pressCombo(combo) {
+  const parts = combo.toLowerCase().split("+").filter(Boolean);
+  const name = parts.pop();
+  if (!name) throw new Error("no key given");
+  const using = parts.map((m) => {
+    if (!MODS[m]) throw new Error("unknown modifier " + m + " (use cmd, shift, ctrl, alt)");
+    return MODS[m];
+  });
+  const se = Application("System Events");
+  const opts = using.length ? { using } : {};
+  if (KEYS[name] != null) se.keyCode(KEYS[name], opts);
+  else if (name.length === 1) se.keystroke(name, opts);
+  else throw new Error("unknown key " + name);
 }
 
 // ---------- accessibility helpers ----------
@@ -160,8 +212,15 @@ function simulator() {
 
 // The device screen is the large group inside the Simulator's device window.
 function deviceScreen(sim) {
+  // With several device windows open, the host names the one to drive (WSM_SIM_WINDOW, the device's name).
+  const envWin = $.NSProcessInfo.processInfo.environment.objectForKey("WSM_SIM_WINDOW");
+  const want = envWin ? envWin.js : "";
+  const titles = [];
   for (const win of children(sim.ax)) {
     if (str(attr(win, "AXRole")) !== "AXWindow") continue;
+    const winTitle = str(attr(win, "AXTitle"));
+    titles.push(winTitle);
+    if (want && !(winTitle === want || winTitle.startsWith(want + " "))) continue;
     for (const g of children(win)) {
       if (str(attr(g, "AXRole")) !== "AXGroup") continue;
       const size = point(g, "AXSize");
@@ -169,11 +228,18 @@ function deviceScreen(sim) {
       if (size && pos && size.w > 200 && size.h > 300) {
         const title = str(attr(win, "AXTitle"));
         const scale = screenshotScale(title);
-        return { el: g, pos, size, scale, info: { window: title, points: size, scale } };
+        return {
+          el: g, pos, size, scale,
+          info: { window: title, points: size, scale, pixels: { w: Math.round(size.w * scale), h: Math.round(size.h * scale) } },
+        };
       }
     }
   }
-  throw new Error("no device window: boot a device and open it in the Simulator app");
+  throw new Error(
+    want
+      ? `no Simulator window for "${want}" (open: ${titles.join(", ") || "none"}); boot it with wsm-sim boot`
+      : "no device window: boot a device and open it in the Simulator app",
+  );
 }
 
 // Screenshot pixels per window point. The host passes it in after taking a
@@ -188,7 +254,7 @@ function toScreen(screen, px, py) {
   return { x: screen.pos.x + px / screen.scale, y: screen.pos.y + py / screen.scale };
 }
 
-function listElements(screen, keepRefs) {
+function listElements(screen, keepRefs, includeUnlabelled) {
   const out = [];
   function walk(el, depth) {
     if (depth > 60 || out.length > 1500) return;
@@ -199,7 +265,8 @@ function listElements(screen, keepRefs) {
       .join(" | ");
     const pos = point(el, "AXPosition");
     const size = point(el, "AXSize");
-    if (label && pos && size && depth > 0) {
+    const acts = actions(el).filter((a) => a === "AXPress" || a === "AXIncrement" || a === "AXDecrement");
+    if ((label || (includeUnlabelled && acts.length)) && pos && size && depth > 0) {
       const s = screen.scale;
       const e = {
         role: role.replace(/^AX/, ""),
@@ -208,7 +275,7 @@ function listElements(screen, keepRefs) {
         y: Math.round((pos.y - screen.pos.y + size.h / 2) * s),
         w: Math.round(size.w * s),
         h: Math.round(size.h * s),
-        actions: actions(el).filter((a) => a === "AXPress" || a === "AXIncrement" || a === "AXDecrement"),
+        actions: acts,
       };
       if (keepRefs) e.ref = el;
       out.push(e);
@@ -226,17 +293,18 @@ function activate(sim) {
   delay(0.15);
 }
 
-function post(type, x, y) {
+function post(type, x, y, clickCount) {
   const e = $.CGEventCreateMouseEvent(null, type, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
+  if (clickCount) $.CGEventSetIntegerValueField(e, $.kCGMouseEventClickState, clickCount);
   $.CGEventPost($.kCGHIDEventTap, e);
 }
 
-function click(sim, x, y) {
+function click(sim, x, y, count) {
   activate(sim);
   post($.kCGEventMouseMoved, x, y);
-  post($.kCGEventLeftMouseDown, x, y);
+  post($.kCGEventLeftMouseDown, x, y, count);
   delay(0.05);
-  post($.kCGEventLeftMouseUp, x, y);
+  post($.kCGEventLeftMouseUp, x, y, count);
 }
 
 function drag(sim, a, b, ms) {
