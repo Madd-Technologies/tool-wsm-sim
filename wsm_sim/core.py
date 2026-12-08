@@ -143,7 +143,7 @@ class Simulator:
         result = json.loads(out[-1])
         if not result.get("ok"):
             raise SimError(result.get("error", "failed") + (
-                ("; on screen: " + ", ".join(result["candidates"][:30])) if result.get("candidates") else ""))
+                ("; on screen: " + summarize_labels(result["candidates"])) if result.get("candidates") else ""))
         return result
 
     # ---------- devices ----------
@@ -246,9 +246,10 @@ class Simulator:
         self.g.run(f"rm -rf {work}", check=False)
         return {"bundle": bundle, "archs": archs, "device": u}
 
-    def launch(self, bundle: str, args: list[str] = (), env: Optional[dict] = None, capture: bool = False) -> dict:
-        """Launch (restarting if running). env sets the app's environment; capture keeps its stdout and stderr
-        for console()."""
+    def launch(self, bundle: str, args: list[str] = (), env: Optional[dict] = None, capture: bool = False,
+               restart: bool = True) -> dict:
+        """Launch the app. restart=True starts it fresh; restart=False brings a running app to the front as it was.
+        env sets the app's environment; capture keeps its stdout and stderr for console()."""
         u = self.device()["udid"]
         pre = " ".join(f"SIMCTL_CHILD_{k}={shlex.quote(str(v))}" for k, v in (env or {}).items())
         out_opts = ""
@@ -256,7 +257,8 @@ class Simulator:
             base = f"/tmp/wsm-sim/console-{u}-{bundle}"
             out_opts = f"--stdout={shlex.quote(base + '.out')} --stderr={shlex.quote(base + '.err')} "
             self.g.run(f"mkdir -p /tmp/wsm-sim && : > {shlex.quote(base + '.out')} && : > {shlex.quote(base + '.err')}")
-        out = self.g.run(f"{pre} xcrun simctl launch --terminate-running-process {out_opts}{u} {shlex.quote(bundle)} "
+        fresh = "--terminate-running-process " if restart else ""
+        out = self.g.run(f"{pre} xcrun simctl launch {fresh}{out_opts}{u} {shlex.quote(bundle)} "
                          + " ".join(shlex.quote(a) for a in args)).strip()
         pid = out.rsplit(":", 1)[-1].strip()
         return {"bundle": bundle, "pid": int(pid) if pid.isdigit() else None, "captured": capture}
@@ -302,10 +304,11 @@ class Simulator:
         remote = f"/tmp/wsm-sim/shot-{u}.png"
         self.g.run(f"mkdir -p /tmp/wsm-sim && xcrun simctl io {u} screenshot {remote} >/dev/null 2>&1")
         if u not in self._scale_cache:
-            w = self.g.run(f"sips -g pixelWidth {remote} | awk '/pixelWidth/ {{print $2}}'").strip()
-            pts = self.agent("screen")["screen"]["points"]["w"]
-            if pts:
-                self._scale_cache[u] = round(int(w) / pts, 4)
+            # The longer sides, so a rotated window gives the same scale (screenshots stay in the device's frame).
+            dims = self.g.run(f"sips -g pixelWidth -g pixelHeight {remote} | awk '/pixel/ {{print $2}}'").split()
+            pts = self.agent("screen")["screen"]["points"]
+            if dims and max(pts["w"], pts["h"]):
+                self._scale_cache[u] = round(max(int(n) for n in dims) / max(pts["w"], pts["h"]), 4)
         return remote
 
     def screenshot(self, max_width: Optional[int] = None, jpeg: bool = False) -> bytes:
@@ -386,9 +389,9 @@ class Simulator:
     def swipe(self, x1: float, y1: float, x2: float, y2: float, ms: int = 300) -> dict:
         return self.agent("swipe", str(x1), str(y1), str(x2), str(y2), str(ms), scale=self.scale())
 
-    def scroll(self, direction: str = "down", amount: float = 0.5) -> dict:
+    def scroll(self, direction: str = "down", amount: float = 0.5, pixels: Optional[dict] = None) -> dict:
         """Scroll the page: 'down' shows what's further down (drags up)."""
-        px = self.screen()["pixels"]
+        px = pixels or self.screen()["pixels"]
         w, h = px["w"], px["h"]
         cx, cy = w / 2, h / 2
         dv, dh = h * min(max(amount, 0.1), 0.8) / 2, w * min(max(amount, 0.1), 0.8) / 2
@@ -404,16 +407,18 @@ class Simulator:
     def scroll_to(self, text: str, direction: str = "down", max_swipes: int = 10) -> dict:
         """Scroll until an element whose label contains text is on screen, and return it."""
         before = None
+        needle = text.lower()
         for _ in range(max_swipes + 1):
-            r = self.ui(text=text)
-            if r["elements"]:
-                return r["elements"][0]
-            sig = tuple(e["label"] for e in self.ui()["elements"])
+            r = self.ui()  # one walk of the screen per swipe
+            hits = [e for e in r["elements"] if needle in e["label"].lower()]
+            if hits:
+                return hits[0]
+            sig = tuple(e["label"] for e in r["elements"])
             if sig == before:
                 break  # the page stopped moving
             before = sig
-            self.scroll(direction, 0.6)
-            time.sleep(0.4)
+            self.scroll(direction, 0.6, r["screen"].get("pixels"))
+            time.sleep(0.3)
         raise SimError(f'"{text}" not found after scrolling {direction}')
 
     def type(self, text: str) -> dict:
@@ -446,7 +451,7 @@ class Simulator:
             if time.time() >= end:
                 break
             time.sleep(0.7)
-        raise SimError(f'"{label}" did not appear within {timeout:g} s; on screen: ' + ", ".join(last[:30]))
+        raise SimError(f'"{label}" did not appear within {timeout:g} s; on screen: ' + summarize_labels(last))
 
     def wait_gone(self, label: str, timeout: float = 30) -> dict:
         end = time.time() + timeout
@@ -499,6 +504,24 @@ class Simulator:
             return self._simctl("ui", "increase_contrast")
         self._simctl("ui", "increase_contrast", "enabled" if on else "disabled")
         return "enabled" if on else "disabled"
+
+    KEYBOARD_KEYS = ("KeyboardAutocorrection", "KeyboardAutocapitalization", "KeyboardCheckSpelling", "KeyboardPrediction")
+
+    def autocorrect(self, on: Optional[bool] = None) -> str:
+        """Get, or turn off (for exact typing in tests) or back on, autocorrect, auto-capitalisation, spell check
+        and predictions. "on" removes the overrides, restoring iOS's defaults. Fields that ask for
+        capitalisation themselves may still capitalise."""
+        u = self.device()["udid"]
+        d = f"xcrun simctl spawn {u} defaults"
+        if on is None:
+            v = self.g.run(f"{d} read com.apple.Preferences KeyboardAutocorrection 2>/dev/null || echo default", check=False).strip()
+            return "off" if v == "0" else "on"
+        if on:
+            cmd = "; ".join(f"{d} delete com.apple.Preferences {k} 2>/dev/null" for k in self.KEYBOARD_KEYS)
+        else:
+            cmd = "; ".join(f"{d} write com.apple.Preferences {k} -bool NO" for k in self.KEYBOARD_KEYS)
+        self.g.run(cmd + "; true")
+        return "on" if on else "off"
 
     def location(self, lat: Optional[float] = None, lon: Optional[float] = None) -> str:
         """Set the device's GPS position, or clear it with no arguments."""
@@ -705,6 +728,19 @@ def audit_elements(elements: list[dict], scale: float, interactive: set) -> list
             issues.append({"issue": "shared label", "detail": f"{len(group)} controls are all called this",
                            "role": group[0]["role"], "label": group[0]["label"], "x": group[0]["x"], "y": group[0]["y"]})
     return issues
+
+
+def summarize_labels(labels: list[str], limit: int = 25, width: int = 60) -> str:
+    """On-screen labels for an error message: one line each, shortened, without repeats."""
+    out: list[str] = []
+    for label in labels:
+        one = " ".join(str(label).split())
+        if len(one) > width:
+            one = one[: width - 3] + "..."
+        if one and one not in out:
+            out.append(one)
+    more = len(out) - limit
+    return "; ".join(out[:limit]) + (f"; and {more} more" if more > 0 else "")
 
 
 def format_ui(ui: dict) -> str:

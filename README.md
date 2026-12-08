@@ -58,7 +58,7 @@ or, from a clone, `pip install .`. You can also run it without installing: `pyth
 | Reading the screen | `screenshot`, `ui` (`--all`, `--text`, `--role`), `audit` | `sim_screenshot`, `sim_ui`, `sim_audit` |
 | Touch and keys | `tap` (by label or point, `--double`, `--long`), `swipe`, `scroll` (`--to TEXT`), `type`, `key` (combos such as `cmd+a`), `home`, `rotate`, `shake` | `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_hardware` |
 | Waiting and checking | `wait` (`--gone`), `assert` (`--not`) | `sim_wait_for` |
-| Device states | `settings` (light or dark, Dynamic Type, Increase Contrast, GPS location, a demo status bar), `privacy` (grant, revoke or reset permissions), `push`, `biometric` (Face ID / Touch ID), `clipboard`, `add-media` | `sim_settings`, `sim_privacy`, `sim_push`, `sim_biometric`, `sim_clipboard`, `sim_add_media` |
+| Device states | `settings` (light or dark, Dynamic Type, Increase Contrast, GPS location, a demo status bar, autocorrect), `privacy` (grant, revoke or reset permissions), `push`, `biometric` (Face ID / Touch ID), `clipboard`, `add-media` | `sim_settings`, `sim_privacy`, `sim_push`, `sim_biometric`, `sim_clipboard`, `sim_add_media` |
 | Evidence | `record start` / `record stop -o run.mp4` | `sim_record` |
 | App internals | `app-data files`, `defaults`, `pull`, `container`, `console`, `crashes` | `sim_app_data` |
 | Repeatable tests | `flow test.json` | `sim_run_flow` |
@@ -70,6 +70,7 @@ wsm-sim doctor                       # checks SSH, Xcode, runtime, Accessibility
 wsm-sim boot "iPhone 17 Pro"         # the first boot of a runtime can take 20 minutes in a VM
 wsm-sim install .\MyApp.tar.gz       # .app folder, .tar.gz, .zip, or an https URL
 wsm-sim launch com.example.myapp --env UITEST=1 --capture
+wsm-sim launch com.example.myapp --keep    # back to the front without restarting
 wsm-sim screenshot -o home.png       # or -o home.jpg --max-width 600 for a small copy
 wsm-sim ui                           # x,y role "label" [press]
 wsm-sim tap "Settings"               # by accessibility label (exact first, then substring)
@@ -113,7 +114,7 @@ A flow is a JSON list of steps. Each step has one action, whose value is its mai
 ]
 ```
 
-The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard` and `status_bar`. A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
+The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard`, `status_bar` and `autocorrect`. A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
 
 ## MCP server
 
@@ -173,7 +174,9 @@ open("shot.png", "wb").write(sim.screenshot())
 ## Notes and limits
 
 - **The window must stay at 100% zoom.** Taps map the device window's points to screenshot pixels with the scale measured from a screenshot, so resizing the Simulator window mid-run can throw taps off. Run `ui` again after resizing.
-- **Typing uses the Mac keyboard.** `type` sends keystrokes to the Simulator. Tap a text field first. If the software keyboard hides itself, that's the Simulator's "Connect Hardware Keyboard" setting.
+- **Typing uses the Mac keyboard.** `type` sends keystrokes to whatever field has focus, so tap the field first. If a search runs or the keyboard closes, the field loses focus and later keys go nowhere; tap it again. iOS autocorrects and capitalises what you type, so `settings --autocorrect off` turns that off for exact text, and `--autocorrect on` restores iOS's defaults. A field can still capitalise if it asks to. If the software keyboard hides itself, that's the Simulator's "Connect Hardware Keyboard" setting.
+- **Rotation turns the Simulator window.** Apps that support landscape redraw; portrait-only apps don't. Screenshots stay in the device's own frame, so read positions again with `ui` after rotating.
+- **Coming back to an app.** `launch --keep` (MCP: `restart: false`) brings a running app to the front as it was. Plain `launch` restarts it.
 - **The guest blocks some folders.** macOS privacy protection stops SSH from reading the guest's Desktop, Documents and Downloads. wsm-sim works in `/tmp/wsm-sim`.
 - **Shared simulator.** Every session that drives the same simulator sees the same screen. Coordinate between agents and people before tapping. `erase`, `biometric`, `privacy` and `settings` change the device for everyone.
 - **Face ID and Touch ID** use the Simulator's own notifications. `enroll` first, then `match` or `fail` while the app is asking.

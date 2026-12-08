@@ -1,6 +1,6 @@
 """Drive the iOS Simulator inside WSM's macOS VM from Windows (or any SSH host)."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .core import Config, SimError, Simulator  # noqa: E402
 

@@ -51,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("args", nargs="*", help="launch arguments")
     la.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="environment variable for the app (repeatable)")
     la.add_argument("--capture", action="store_true", help="keep stdout/stderr for `console`")
+    la.add_argument("--keep", action="store_true", help="bring a running app to the front as it was, without restarting it")
     for name, text in (("terminate", "stop an app"), ("uninstall", "remove an app and its data")):
         cmd(name, text).add_argument("bundle")
     cmd("apps", "list installed user apps")
@@ -109,6 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--contrast", choices=["on", "off"], help="Increase Contrast")
     st.add_argument("--location", metavar="LAT,LON", help="GPS position, or 'clear'")
     st.add_argument("--status-bar", choices=["demo", "clear"], help="demo pins 9:41 and full bars")
+    st.add_argument("--autocorrect", choices=["on", "off"], help="off types text exactly (autocorrect, capitals, predictions)")
     pv = cmd("privacy", "grant, revoke or reset an app permission")
     pv.add_argument("action", choices=["grant", "revoke", "reset"])
     pv.add_argument("service", choices=list(Simulator.PRIVACY_SERVICES))
@@ -168,7 +170,7 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         return sim.install(args.source)
     if c == "launch":
         env = dict(e.split("=", 1) for e in args.env if "=" in e)
-        return sim.launch(args.bundle, args.args, env, args.capture)
+        return sim.launch(args.bundle, args.args, env, args.capture, restart=not args.keep)
     if c == "terminate":
         return sim.terminate(args.bundle) or "stopped"
     if c == "uninstall":
@@ -233,9 +235,12 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
                 done.append("location " + sim.location(lat, lon))
         if args.status_bar:
             done.append("status bar " + sim.status_bar(clear=args.status_bar == "clear"))
+        if args.autocorrect:
+            done.append("autocorrect " + sim.autocorrect(args.autocorrect == "on"))
         if done:
             return "; ".join(done)
-        return {"appearance": sim.appearance(), "content_size": sim.content_size(), "increase_contrast": sim.increase_contrast()}
+        return {"appearance": sim.appearance(), "content_size": sim.content_size(),
+                "increase_contrast": sim.increase_contrast(), "autocorrect": sim.autocorrect()}
     if c == "privacy":
         return sim.privacy(args.action, args.service, args.bundle)
     if c == "push":

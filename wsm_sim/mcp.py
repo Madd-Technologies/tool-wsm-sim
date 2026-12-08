@@ -43,7 +43,7 @@ TOOLS: list[dict] = [
     {"name": "sim_devices", "description": "List simulator devices with their state and UDID.", "inputSchema": _obj({})},
     {"name": "sim_boot", "description": "Boot a device (default: an iPhone) and open it in the Simulator app. The first boot of a runtime can take many minutes.", "inputSchema": _obj({"device": {**S, "description": "device name or UDID"}})},
     {"name": "sim_install", "description": "Install a simulator build: a .app folder or .tar.gz/.zip path on the host, or an http(s) URL to an archive.", "inputSchema": _obj({"source": S}, ["source"])},
-    {"name": "sim_launch", "description": "Launch an app by bundle id, restarting it if it is running. env sets environment variables in the app (for test hooks); capture keeps stdout/stderr for sim_app_data console.", "inputSchema": _obj({"bundle": S, "args": {"type": "array", "items": S}, "env": {"type": "object", "additionalProperties": S}, "capture": B}, ["bundle"])},
+    {"name": "sim_launch", "description": "Launch an app by bundle id, restarting it if it is running (restart=false brings a running app to the front as it was). env sets environment variables in the app (for test hooks); capture keeps stdout/stderr for sim_app_data console.", "inputSchema": _obj({"bundle": S, "args": {"type": "array", "items": S}, "env": {"type": "object", "additionalProperties": S}, "capture": B, "restart": B}, ["bundle"])},
     {"name": "sim_terminate", "description": "Stop an app by bundle id.", "inputSchema": _obj({"bundle": S}, ["bundle"])},
     {"name": "sim_uninstall", "description": "Remove an app and its data.", "inputSchema": _obj({"bundle": S}, ["bundle"])},
     {"name": "sim_apps", "description": "List installed user apps (bundle ids).", "inputSchema": _obj({})},
@@ -58,7 +58,7 @@ TOOLS: list[dict] = [
     {"name": "sim_key", "description": "Press a key or combo: return, escape, delete, tab, space, up/down/left/right, home, end, pageup, pagedown, or e.g. cmd+a, cmd+shift+k.", "inputSchema": _obj({"combo": S, "observe": OBSERVE}, ["combo"])},
     {"name": "sim_hardware", "description": "Device hardware: the Home button, rotating the device, or a shake gesture.", "inputSchema": _obj({"action": _enum("home", "rotate_left", "rotate_right", "shake"), "observe": OBSERVE}, ["action"])},
     {"name": "sim_wait_for", "description": "Wait until an element whose label contains the text appears (or with gone=true, disappears). timeout=0 checks once, as an assertion; it fails with what is on screen instead.", "inputSchema": _obj({"label": S, "timeout": N, "gone": B}, ["label"])},
-    {"name": "sim_settings", "description": "Get or set device settings for testing every state: appearance light/dark, content_size (Dynamic Type: large is default, accessibility-* the largest), increase_contrast, location (lat/lon; clear_location to remove), and status_bar ('demo' pins 9:41 and full bars for clean screenshots, 'clear' removes it). With no arguments returns the current appearance, text size and contrast.", "inputSchema": _obj({"appearance": _enum("light", "dark"), "content_size": S, "increase_contrast": B, "lat": N, "lon": N, "clear_location": B, "status_bar": _enum("demo", "clear")})},
+    {"name": "sim_settings", "description": "Get or set device settings for testing every state: appearance light/dark, content_size (Dynamic Type: large is default, accessibility-* the largest), increase_contrast, location (lat/lon; clear_location to remove), status_bar ('demo' pins 9:41 and full bars for clean screenshots, 'clear' removes it), and autocorrect (false types text exactly: no autocorrect, capitals or predictions; true restores iOS's defaults). With no arguments returns the current appearance, text size, contrast and autocorrect.", "inputSchema": _obj({"appearance": _enum("light", "dark"), "content_size": S, "increase_contrast": B, "lat": N, "lon": N, "clear_location": B, "status_bar": _enum("demo", "clear"), "autocorrect": B})},
     {"name": "sim_privacy", "description": "grant, revoke or reset an app's permission (camera, photos, location, location-always, contacts, microphone, calendar, reminders, motion, media-library, siri, all) to skip or exercise permission prompts.", "inputSchema": _obj({"action": _enum("grant", "revoke", "reset"), "service": S, "bundle": S}, ["action", "service"])},
     {"name": "sim_push", "description": "Deliver a push notification to an app. payload is the APNs JSON, e.g. {\"aps\": {\"alert\": {\"title\": \"Hi\", \"body\": \"Test\"}}}.", "inputSchema": _obj({"bundle": S, "payload": {"type": "object"}}, ["bundle", "payload"])},
     {"name": "sim_biometric", "description": "Face ID / Touch ID: enroll or unenroll the device, then match (successful scan) or fail (rejected scan) when the app asks.", "inputSchema": _obj({"action": _enum("enroll", "unenroll", "match", "fail")}, ["action"])},
@@ -123,9 +123,12 @@ class Server:
             done.append("location " + s.location(a["lat"], a["lon"]))
         if a.get("status_bar"):
             done.append("status bar " + s.status_bar(clear=a["status_bar"] == "clear"))
+        if a.get("autocorrect") is not None:
+            done.append("autocorrect " + s.autocorrect(bool(a["autocorrect"])))
         if done:
             return "; ".join(done)
-        return {"appearance": s.appearance(), "content_size": s.content_size(), "increase_contrast": s.increase_contrast()}
+        return {"appearance": s.appearance(), "content_size": s.content_size(),
+                "increase_contrast": s.increase_contrast(), "autocorrect": s.autocorrect()}
 
     def _record(self, a: dict) -> Any:
         if a["action"] == "start":
@@ -215,7 +218,8 @@ class Server:
             "sim_devices": s.devices,
             "sim_boot": lambda: s.boot(a.get("device")),
             "sim_install": lambda: s.install(a["source"]),
-            "sim_launch": lambda: s.launch(a["bundle"], a.get("args") or [], a.get("env"), bool(a.get("capture"))),
+            "sim_launch": lambda: s.launch(a["bundle"], a.get("args") or [], a.get("env"), bool(a.get("capture")),
+                                           restart=a.get("restart", True) is not False),
             "sim_terminate": lambda: s.terminate(a["bundle"]) or "stopped",
             "sim_uninstall": lambda: s.uninstall(a["bundle"]) or "removed",
             "sim_apps": s.apps,
