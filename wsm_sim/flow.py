@@ -96,6 +96,7 @@ def _actions(sim: Simulator, shots: list, out: Optional[Path]) -> dict[str, Call
         "clipboard": lambda v, o: sim.clipboard(None if v is None else str(v)),
         "status_bar": lambda v, o: sim.status_bar(clear=(v == "clear")),
         "autocorrect": lambda v, o: sim.autocorrect(v in (True, "on")),
+        "settle": lambda v, o: f"{'settled' if sim.settle(float(v or 5))['stable'] else 'still moving'}",
     }
 
 
@@ -103,7 +104,7 @@ ACTIONS = sorted([
     "launch", "terminate", "open_url", "tap", "double_tap", "long_press", "type", "key", "swipe", "scroll",
     "scroll_to", "wait", "wait_gone", "assert", "assert_not", "screenshot", "sleep", "home", "rotate", "shake",
     "appearance", "content_size", "location", "privacy", "push", "biometric", "clipboard", "status_bar",
-    "autocorrect",
+    "autocorrect", "settle",
 ])
 
 
