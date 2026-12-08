@@ -66,7 +66,8 @@ def _actions(sim: Simulator, shots: list, out: Optional[Path]) -> dict[str, Call
         return sim.location(lat, lon)
 
     return {
-        "launch": lambda v, o: sim.launch(str(v), o.get("args") or [], o.get("env"), bool(o.get("capture"))),
+        "launch": lambda v, o: sim.launch(str(v), o.get("args") or [], o.get("env"), bool(o.get("capture")),
+                                          restart=o.get("restart", True) is not False),
         "terminate": lambda v, o: sim.terminate(str(v)),
         "open_url": lambda v, o: sim.open_url(str(v)),
         "tap": tap,
@@ -94,6 +95,7 @@ def _actions(sim: Simulator, shots: list, out: Optional[Path]) -> dict[str, Call
         "biometric": lambda v, o: sim.biometric(str(v)),
         "clipboard": lambda v, o: sim.clipboard(None if v is None else str(v)),
         "status_bar": lambda v, o: sim.status_bar(clear=(v == "clear")),
+        "autocorrect": lambda v, o: sim.autocorrect(v in (True, "on")),
     }
 
 
@@ -101,6 +103,7 @@ ACTIONS = sorted([
     "launch", "terminate", "open_url", "tap", "double_tap", "long_press", "type", "key", "swipe", "scroll",
     "scroll_to", "wait", "wait_gone", "assert", "assert_not", "screenshot", "sleep", "home", "rotate", "shake",
     "appearance", "content_size", "location", "privacy", "push", "biometric", "clipboard", "status_bar",
+    "autocorrect",
 ])
 
 

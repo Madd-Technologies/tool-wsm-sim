@@ -5,7 +5,7 @@ import unittest
 
 from wsm_sim import flow
 from wsm_sim.cli import build_parser
-from wsm_sim.core import SimError, Simulator, audit_elements, format_ui
+from wsm_sim.core import SimError, Simulator, audit_elements, format_ui, summarize_labels
 from wsm_sim.mcp import TOOLS, Server
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
@@ -81,6 +81,16 @@ class FormatAndAudit(unittest.TestCase):
         self.assertEqual(audit_elements([el("Button", "OK")], 3, Simulator.INTERACTIVE), [])
 
 
+class Labels(unittest.TestCase):
+    def test_summary_is_short_single_line_and_deduped(self):
+        long_text = "Hi there,\n\nthis draft goes on and on " * 5
+        text = summarize_labels(["OK", "OK", long_text] + [f"Row {i}" for i in range(40)])
+        self.assertNotIn("\n", text)
+        self.assertEqual(text.count("OK"), 1)
+        self.assertIn("...", text)
+        self.assertTrue(text.endswith("and 17 more"))
+
+
 class Flows(unittest.TestCase):
     def test_every_action_has_a_handler(self):
         handlers = flow._actions(FakeSim(), [], None)
@@ -98,6 +108,8 @@ class Flows(unittest.TestCase):
         sim = FakeSim([el("Button", "Welcome back")])
         report = flow.run_flow(sim, [
             {"launch": "com.example.app", "env": {"UITEST": "1"}},
+            {"launch": "com.example.app", "restart": False},
+            {"autocorrect": "off"},
             {"tap": "Sign in", "index": 1},
             {"tap": [10, 20]},
             {"long_press": "Row", "ms": 500},
@@ -112,6 +124,8 @@ class Flows(unittest.TestCase):
         self.assertIn(("tap", (), {"x": 10.0, "y": 20.0}), sim.calls)
         self.assertIn(("long_press", ("Row", None, None, 500, 0), {}), sim.calls)
         self.assertIn(("location", (30.27, -97.74), {}), sim.calls)
+        self.assertIn(("launch", ("com.example.app", [], None, False), {"restart": False}), sim.calls)
+        self.assertIn(("autocorrect", (False,), {}), sim.calls)
 
     def test_flow_stops_at_first_failure_with_a_screenshot(self):
         sim = FakeSim([])
@@ -189,7 +203,8 @@ class Cli(unittest.TestCase):
                      ["scroll", "--to", "Terms"], ["settings", "--appearance", "dark", "--location", "1,2"],
                      ["privacy", "grant", "photos", "com.example"], ["push", "com.example", "hello"], ["record", "stop", "-o", "a.mp4"],
                      ["app-data", "pull", "com.example", "Library/x.plist"], ["flow", "f.json"], ["erase", "--yes"],
-                     ["launch", "com.example", "--env", "A=1", "--capture"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"]):
+                     ["launch", "com.example", "--env", "A=1", "--capture"], ["launch", "com.example", "--keep"],
+                     ["settings", "--autocorrect", "off"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"]):
             p.parse_args(argv)
 
 
