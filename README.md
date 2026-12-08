@@ -44,7 +44,7 @@ The tool finds WSM's guest key at `%LOCALAPPDATA%\Programs\WSM\runtime\config\gu
 ## Install
 
 ```powershell
-pip install git+https://github.com/<owner>/wsm-sim
+pip install git+https://github.com/Madd-Technologies/tool-wsm-sim
 ```
 
 or, from a clone, `pip install .`. You can also run it without installing: `python -m wsm_sim …` from the repository folder.
