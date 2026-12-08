@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Drive the iOS Simulator inside WSM's macOS VM from Windows, for people and AI agents (CLI + MCP server)."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []
 keywords = ["ios", "simulator", "wsm", "mcp", "macos", "testing", "agents"]
 classifiers = [

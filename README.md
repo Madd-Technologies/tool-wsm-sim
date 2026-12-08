@@ -5,7 +5,7 @@ Drive the iOS Simulator inside [WSM](https://github.com/mxhm11cr/WSM)'s macOS VM
 - **`wsm-sim`**, a command line for people and scripts.
 - **An MCP server** (`wsm-sim mcp`), so AI coding agents such as Claude Code, Codex, Antigravity and Cursor can test iOS apps themselves.
 
-It's pure Python (3.9+, standard library only) and talks to the guest over the SSH connection WSM already sets up. Nothing gets installed in macOS: a small JavaScript-for-Automation agent is uploaded to `/tmp` and run with `osascript`.
+It's pure Python (3.10+, standard library only) and talks to the guest over the SSH connection WSM already sets up. Nothing gets installed in macOS: a small JavaScript-for-Automation agent is uploaded to `/tmp` and run with `osascript`.
 
 ## How it works
 

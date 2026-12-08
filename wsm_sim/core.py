@@ -2,7 +2,7 @@
 
 Everything runs through the system `ssh` and `scp` clients, so the only
 requirement on the host is OpenSSH (built into Windows 10 and later, macOS
-and Linux) and Python 3.9 or later.
+and Linux) and Python 3.10 or later.
 """
 
 from __future__ import annotations
