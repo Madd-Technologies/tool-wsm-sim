@@ -58,6 +58,7 @@ or, from a clone, `pip install .`. You can also run it without installing: `pyth
 | Reading the screen | `screenshot`, `ui` (`--all`, `--text`, `--role`), `audit` | `sim_screenshot`, `sim_ui`, `sim_audit` |
 | Touch and keys | `tap` (by label or point, `--double`, `--long`), `swipe`, `scroll` (`--to TEXT`), `type`, `key` (combos such as `cmd+a`), `home`, `rotate`, `shake` | `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_hardware` |
 | Waiting and checking | `wait` (`--gone`), `assert` (`--not`) | `sim_wait_for` |
+| Watching the screen | `settle`, `watch` (`--tap`), `burst` (`--tap`) | `sim_settle`, `sim_watch`, `sim_burst` |
 | Device states | `settings` (light or dark, Dynamic Type, Increase Contrast, GPS location, a demo status bar, autocorrect), `privacy` (grant, revoke or reset permissions), `push`, `biometric` (Face ID / Touch ID), `clipboard`, `add-media` | `sim_settings`, `sim_privacy`, `sim_push`, `sim_biometric`, `sim_clipboard`, `sim_add_media` |
 | Evidence | `record start` / `record stop -o run.mp4` | `sim_record` |
 | App internals | `app-data files`, `defaults`, `pull`, `container`, `console`, `crashes` | `sim_app_data` |
@@ -95,6 +96,20 @@ wsm-sim flow checkout.json --out shots
 
 Add `--json` to any command for machine-readable output, and `--device NAME|UDID` to target a specific device. With several devices booted, each command drives that device's own window.
 
+## Watching the screen
+
+An AI model can't watch video, but these three tools give it the frames it needs for UI checks:
+
+- **`settle`** takes screenshots until two in a row match, then returns that one, so a check never judges a half-finished transition. On a still screen it returns in under a second. A spinner or video never settles, so it returns the last frame when the timeout runs out and says so.
+- **`watch [seconds] [--tap LABEL]`** samples the screen's labels and prints a timeline of what appeared and what disappeared, catching toasts, spinners, banners and errors that vanish before a screenshot. It's text only, so it's cheap. Each sample walks the accessibility tree, so the resolution is about 0.3 s on simple screens and 0.7 s on long lists.
+- **`burst [seconds] [--tap LABEL]`** records at full frame rate and returns one contact-sheet image of evenly spaced frames, left to right and then down, with their times. It shows an animation, a layout jump or a flicker in a single image. It needs ffmpeg on the host (`winget install Gyan.FFmpeg`, or set `WSM_SIM_FFMPEG`). The Simulator records a frame only when the screen changes, and burst holds the last frame to fill the time.
+
+```powershell
+wsm-sim tap "Save"; wsm-sim settle -o saved.png
+wsm-sim watch 4 --tap "Save"          # 0.25s + StaticText: Saving... / 1.10s - StaticText: Saving...
+wsm-sim burst 1.5 --tap "Open" --frames 9 --columns 3 -o open-animation.jpg
+```
+
 ## Flows
 
 A flow is a JSON list of steps. Each step has one action, whose value is its main argument, plus options. Every step is checked before any of them runs. A flow stops at the first failure and saves a screenshot of it.
@@ -114,7 +129,7 @@ A flow is a JSON list of steps. Each step has one action, whose value is its mai
 ]
 ```
 
-The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard`, `status_bar` and `autocorrect`. A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
+The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard`, `status_bar`, `autocorrect` and `settle`. A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
 
 ## MCP server
 

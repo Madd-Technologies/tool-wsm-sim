@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import __version__
-from .core import Config, SimError, Simulator, format_ui
+from .core import Config, SimError, Simulator, format_timeline, format_ui
 from .flow import ACTIONS, run_flow
 
 PROTOCOL = "2025-06-18"
@@ -50,6 +50,9 @@ TOOLS: list[dict] = [
     {"name": "sim_open_url", "description": "Open a URL or deep link on the device (web pages open in Safari, so web apps can be tested too).", "inputSchema": _obj({"url": S}, ["url"])},
     {"name": "sim_logs", "description": "Recent unified-log lines from an app (NSLog, os_log, console.log in React Native).", "inputSchema": _obj({"bundle": S, "seconds": N, "grep": S}, ["bundle"])},
     {"name": "sim_screenshot", "description": "Screenshot of the device. Comes back shrunk to max_width (default 600) with a note giving the factor to turn points read off it into tap coordinates; full=true gives the full-size PNG; save_to writes the full PNG to a host path instead of returning it.", "inputSchema": _obj({"max_width": I, "full": B, "save_to": S})},
+    {"name": "sim_settle", "description": "Wait until the screen stops changing (two identical screenshots in a row), then return that screenshot. Use after an action instead of guessing a sleep, so a check never judges a half-finished transition. Says whether it settled; a spinner or video never does.", "inputSchema": _obj({"timeout": N, "max_width": {**I, "description": "default 600"}})},
+    {"name": "sim_watch", "description": "Watch the screen for a few seconds and get a text timeline of what appeared and disappeared, and when (toasts, spinners, errors, banners that vanish too fast for a screenshot). With tap, presses that label after the first sample to see what the tap does. Cheap: text only.", "inputSchema": _obj({"seconds": N, "interval_ms": I, "tap": S})},
+    {"name": "sim_burst", "description": "Record a few seconds at full frame rate and get one contact-sheet image of evenly spaced frames (left to right, top to bottom) with their times, to judge animations, transitions, layout jumps and flicker. With tap, presses that label once recording starts. Needs ffmpeg on the host.", "inputSchema": _obj({"seconds": N, "frames": I, "columns": I, "width": I, "tap": S})},
     {"name": "sim_ui", "description": "The screen's elements: centre point, role, label and actions, as a compact table (format=json for JSON). Prefer this to a screenshot for finding what to tap. all=true adds controls with no label; text/role filter. Elements scrolled off screen are left out. " + COORDS, "inputSchema": _obj({"all": B, "text": S, "role": S, "format": _enum("text", "json")})},
     {"name": "sim_tap", "description": "Tap an element by its label (exact match first, then substring; role and index narrow it; exact=true forbids substring matches), or a point x,y. kind=double or long (ms) for double-tap and long-press. " + COORDS, "inputSchema": _obj({"label": S, "x": N, "y": N, "index": I, "role": S, "exact": B, "kind": _enum("single", "double", "long"), "ms": I, "observe": OBSERVE})},
     {"name": "sim_swipe", "description": "Drag from (x1, y1) to (x2, y2) over ms milliseconds (edge swipes, pull to refresh, sliders, reordering). " + COORDS, "inputSchema": _obj({"x1": N, "y1": N, "x2": N, "y2": N, "ms": I, "observe": OBSERVE}, ["x1", "y1", "x2", "y2"])},
@@ -164,6 +167,21 @@ class Server:
                 return f"{len(data)} bytes of binary data; pass save_to to keep it"
         raise SimError(f"unknown what={what}")
 
+    def _settle(self, a: dict) -> list[dict]:
+        width = int(a.get("max_width") or 600)
+        r = self.sim.settle(float(a.get("timeout") or 5), width, True)
+        full = self.sim.full_width()
+        note = (f"{'Settled' if r['stable'] else 'Still moving'} after {r['seconds']} s ({r['frames']} frames). "
+                f"Image is {width} px wide; multiply x and y by {round(full / width, 4)} for sim_tap.")
+        return [_image(r["image"], "image/jpeg"), _text(note)]
+
+    def _burst(self, a: dict) -> list[dict]:
+        r = self.sim.burst(float(a.get("seconds") or 2), int(a.get("frames") or 12), int(a.get("columns") or 4),
+                           int(a.get("width") or 260), a.get("tap"))
+        note = (f"{r['frames']} frames in a {r['columns']}x{r['rows']} grid, left to right then down, at "
+                + ", ".join(f"{t}s" for t in r["times"]) + ".")
+        return [_image(r["image"], "image/jpeg"), _text(note)]
+
     def _flow(self, a: dict) -> list[dict]:
         report = run_flow(self.sim, a["steps"], a.get("out_dir"))
         png = report.pop("_failure_png", None)
@@ -242,6 +260,12 @@ class Server:
             return self._screenshot(a)
         if name == "sim_run_flow":
             return self._flow(a)
+        if name == "sim_settle":
+            return self._settle(a)
+        if name == "sim_burst":
+            return self._burst(a)
+        if name == "sim_watch":
+            return [_text(format_timeline(s.watch(float(a.get("seconds") or 3), int(a.get("interval_ms") or 250), a.get("tap"))))]
         if name in acting:
             return self._observe(a, acting[name]())
         if name in plain:
@@ -260,6 +284,7 @@ class Server:
                 "serverInfo": {"name": "wsm-sim", "version": __version__},
                 "instructions": "Drives the iOS Simulator in a WSM macOS VM. Start with sim_doctor. Use sim_ui to read the "
                 "screen and sim_tap with a label to press things (pass observe=true to get the next screen back); "
+                "sim_settle before judging a screen, sim_watch to catch things that flash by, sim_burst to see motion; "
                 "sim_screenshot to check how it looks; sim_settings, sim_privacy, sim_push and sim_biometric to set up "
                 "states; sim_run_flow for repeatable multi-step tests. The simulator may be shared and signed in to "
                 "real accounts: never send, buy or delete anything unless the user asked. " + COORDS,

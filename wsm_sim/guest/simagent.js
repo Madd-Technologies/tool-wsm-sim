@@ -22,6 +22,8 @@
 //   home                        press the device's Home button
 //   rotate <left|right>         rotate the device
 //   shake                       shake gesture
+//   watch <seconds> <ms> [label] sample the screen's labels every <ms> for <seconds>; with a label,
+//                               tap it after the first sample (to watch what the tap does)
 //
 // The process that runs it (for SSH, /usr/libexec/sshd-keygen-wrapper) needs
 // Accessibility access in System Settings > Privacy & Security.
@@ -83,24 +85,29 @@ function main(argv) {
       post($.kCGEventLeftMouseUp, p.x, p.y);
       return { ok: true };
     }
-    case "tap-label": {
-      const needle = String(argv[1] || "").toLowerCase();
-      const index = argv[2] ? +argv[2] : 0;
-      const role = argv[3] ? String(argv[3]).toLowerCase() : "";
-      const exactOnly = argv[4] === "exact";
-      const all = listElements(screen, true).filter((e) => !role || e.role.toLowerCase() === role);
-      const exact = all.filter((e) => e.label.toLowerCase() === needle);
-      const hits = exact.length || exactOnly ? exact : all.filter((e) => e.label.toLowerCase().includes(needle));
-      const hit = hits[index];
-      if (!hit) return { ok: false, error: `no element matches "${argv[1]}"`, candidates: all.map((e) => e.label).slice(0, 60) };
-      let how = "click";
-      if (hit.actions.includes("AXPress") && $.AXUIElementPerformAction(hit.ref, $("AXPress")) === 0) how = "press";
-      else {
-        const p = toScreen(screen, hit.x, hit.y);
-        click(sim, p.x, p.y, 1);
+    case "tap-label":
+      return tapLabel(sim, screen, argv[1], argv[2] ? +argv[2] : 0, argv[3] || "", argv[4] === "exact");
+    case "watch": {
+      const seconds = Math.min(Math.max(+argv[1] || 3, 0.5), 30);
+      const every = Math.max(+argv[2] || 250, 50) / 1000;
+      const px = screen.info.pixels;
+      const sample = () =>
+        listElements(screen)
+          .filter((e) => e.x >= 0 && e.y >= 0 && e.x <= px.w && e.y <= px.h)
+          .map((e) => e.role.replace(/^AX/, "") + ": " + e.label);
+      const t0 = Date.now();
+      const samples = [{ t: 0, labels: sample() }];
+      let tapped = null;
+      if (argv[3]) {
+        const r = tapLabel(sim, screen, argv[3], 0, "", false);
+        if (!r.ok) return r;
+        tapped = r.tapped.label;
       }
-      delete hit.ref;
-      return { ok: true, tapped: hit, how, matches: hits.length };
+      while ((Date.now() - t0) / 1000 < seconds) {
+        delay(every);
+        samples.push({ t: (Date.now() - t0) / 1000, labels: sample() });
+      }
+      return { ok: true, tapped, samples };
     }
     case "swipe": {
       drag(sim, px(1), px(3), argv[5] ? +argv[5] : 300);
@@ -128,6 +135,24 @@ function main(argv) {
       return { ok: true };
   }
   throw new Error("unknown command " + cmd);
+}
+
+function tapLabel(sim, screen, text, index, roleName, exactOnly) {
+  const needle = String(text || "").toLowerCase();
+  const role = String(roleName || "").toLowerCase();
+  const all = listElements(screen, true).filter((e) => !role || e.role.toLowerCase() === role);
+  const exact = all.filter((e) => e.label.toLowerCase() === needle);
+  const hits = exact.length || exactOnly ? exact : all.filter((e) => e.label.toLowerCase().includes(needle));
+  const hit = hits[index || 0];
+  if (!hit) return { ok: false, error: `no element matches "${text}"`, candidates: all.map((e) => e.label).slice(0, 60) };
+  let how = "click";
+  if (hit.actions.includes("AXPress") && $.AXUIElementPerformAction(hit.ref, $("AXPress")) === 0) how = "press";
+  else {
+    const p = toScreen(screen, hit.x, hit.y);
+    click(sim, p.x, p.y, 1);
+  }
+  delete hit.ref;
+  return { ok: true, tapped: hit, how, matches: hits.length };
 }
 
 function pressCombo(combo) {

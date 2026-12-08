@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import time
@@ -628,6 +629,82 @@ class Simulator:
             raise SimError("not recording; call record_start first")
         return self.g.fetch(f)
 
+    # ---------- watching the screen ----------
+
+    def settle(self, timeout: float = 5, max_width: Optional[int] = None, jpeg: bool = False) -> dict:
+        """Wait until the screen stops changing (two screenshots in a row are identical), then return that
+        screenshot. Use after an action instead of a fixed sleep. Something that never stops moving (a spinner,
+        a video) returns the last frame with stable=False when the timeout runs out."""
+        u = self.device()["udid"]
+        self._capture(u)  # makes sure the scale is known
+        tries = max(2, int(float(timeout) / 0.3) + 1)
+        d = "/tmp/wsm-sim"
+        script = (
+            f'prev=""; n=0; for i in $(seq 1 {tries}); do f={d}/settle-{u}-$((i % 2)).png; '
+            f'xcrun simctl io {u} screenshot "$f" >/dev/null 2>&1 || continue; n=$i; h=$(md5 -q "$f"); '
+            f'if [ "$h" = "$prev" ]; then echo "stable $i $f"; exit 0; fi; prev=$h; last=$f; done; echo "moving $n $last"'
+        )
+        t = time.time()
+        out = self.g.run(script, timeout=int(timeout) + 60).strip().split()
+        elapsed = round(time.time() - t, 2)
+        if len(out) < 3:
+            raise SimError("could not take screenshots")
+        state, frames, path = out[0], int(out[1]), out[2]
+        if max_width or jpeg:
+            small = f"{d}/settle-{u}-small." + ("jpg" if jpeg else "png")
+            opts = (f"-Z {int(max_width)} " if max_width else "") + ("-s format jpeg -s formatOptions 75 " if jpeg else "")
+            self.g.run(f"sips {opts}{path} --out {small} >/dev/null")
+            path = small
+        return {"stable": state == "stable", "seconds": elapsed, "frames": frames, "image": self.g.fetch(path)}
+
+    def watch(self, seconds: float = 3, interval_ms: int = 250, tap: Optional[str] = None) -> dict:
+        """Sample the screen's elements for a few seconds and report what appeared and disappeared, and when.
+        With tap, presses that label right after the first sample, to see what the tap does (toasts, spinners
+        and errors that vanish before a screenshot would catch them)."""
+        args = ["watch", str(float(seconds)), str(int(interval_ms))] + ([tap] if tap else [])
+        r = self.agent(*args, scale=self.scale())
+        timeline = diff_samples(r["samples"])
+        return {"tapped": r.get("tapped"), "samples": len(r["samples"]),
+                "seconds": r["samples"][-1]["t"] if r["samples"] else 0,
+                "start": r["samples"][0]["labels"] if r["samples"] else [], "timeline": timeline}
+
+    def burst(self, seconds: float = 2, frames: int = 12, columns: int = 4, width: int = 260,
+              tap: Optional[str] = None, ffmpeg: Optional[str] = None) -> dict:
+        """Record the screen for a few seconds (optionally tapping a label first) and return one contact-sheet
+        image of evenly spaced frames, left to right, top to bottom, with their times. Shows an animation,
+        layout jump or flicker in a single image. Needs ffmpeg on the host (WSM_SIM_FFMPEG or PATH)."""
+        exe = ffmpeg or os.environ.get("WSM_SIM_FFMPEG") or shutil.which("ffmpeg")
+        if not exe:
+            raise SimError("burst needs ffmpeg on this computer: install it (winget install Gyan.FFmpeg) "
+                           "or set WSM_SIM_FFMPEG to its path")
+        seconds = min(max(float(seconds), 0.5), 15)
+        frames = min(max(int(frames), 2), 36)
+        columns = min(max(int(columns), 1), frames)
+        started = time.time()
+        self.record_start()
+        try:
+            # The recorder's first frame comes about a third of a second after the start command;
+            # the sheet begins at the tap (or now), so skip what came before.
+            offset = max(0.0, time.time() - started - 0.35)
+            if tap:
+                self.tap(tap)
+            time.sleep(seconds)
+        finally:
+            mp4 = self.record_stop()
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="wsm-sim-") as tmp:
+            src, out = Path(tmp) / "burst.mp4", Path(tmp) / "sheet.jpg"
+            src.write_bytes(mp4)
+            cmd = burst_command(exe, str(src), str(out), seconds, frames, columns, width, offset)
+            p = subprocess.run(cmd, capture_output=True, timeout=120, **_no_window())
+            if p.returncode != 0 or not out.exists():
+                raise SimError("ffmpeg failed: " + p.stderr.decode("utf-8", "replace").strip()[-600:])
+            image = out.read_bytes()
+        step = seconds / frames
+        rows = -(-frames // columns)
+        return {"image": image, "frames": frames, "columns": columns, "rows": rows,
+                "times": [round(i * step, 2) for i in range(frames)], "video_bytes": len(mp4)}
+
     # ---------- app data and diagnostics ----------
 
     def container(self, bundle: str, kind: str = "data") -> str:
@@ -728,6 +805,50 @@ def audit_elements(elements: list[dict], scale: float, interactive: set) -> list
             issues.append({"issue": "shared label", "detail": f"{len(group)} controls are all called this",
                            "role": group[0]["role"], "label": group[0]["label"], "x": group[0]["x"], "y": group[0]["y"]})
     return issues
+
+
+def diff_samples(samples: list[dict]) -> list[dict]:
+    """Turn sampled label lists into a timeline of what appeared and what went away."""
+    timeline: list[dict] = []
+    if not samples:
+        return timeline
+    prev = list(samples[0]["labels"])
+    for smp in samples[1:]:
+        cur = list(smp["labels"])
+        appeared = [x for x in dict.fromkeys(cur) if x not in prev]
+        gone = [x for x in dict.fromkeys(prev) if x not in cur]
+        if appeared or gone:
+            timeline.append({"t": round(smp["t"], 2), "appeared": appeared, "gone": gone})
+        prev = cur
+    return timeline
+
+
+def format_timeline(w: dict, width: int = 80) -> str:
+    def short(x: str) -> str:
+        x = " ".join(x.split())
+        return x if len(x) <= width else x[: width - 3] + "..."
+    lines = [f"watched {w['seconds']:.1f} s in {w['samples']} samples"
+             + (f", after tapping {w['tapped']!r}" if w.get("tapped") else "")]
+    if not w["timeline"]:
+        lines.append("nothing on screen changed")
+    for ev in w["timeline"][:60]:
+        for x in ev["appeared"][:15]:
+            lines.append(f"{ev['t']:5.2f}s + {short(x)}")
+        for x in ev["gone"][:15]:
+            lines.append(f"{ev['t']:5.2f}s - {short(x)}")
+    return "\n".join(lines)
+
+
+def burst_command(exe: str, src: str, out: str, seconds: float, frames: int, columns: int, width: int,
+                  offset: float = 0.0) -> list[str]:
+    """ffmpeg arguments for a contact sheet: frames evenly spaced over seconds from offset, tiled columns wide.
+    The Simulator records a frame only when the screen changes, so the last frame is held to fill the time."""
+    rows = -(-frames // columns)
+    fps = frames / seconds
+    vf = (f"tpad=stop_mode=clone:stop_duration={offset + seconds + 1:.2f},fps={fps:.4f},"
+          f"trim=start={offset:.2f},setpts=PTS-STARTPTS,scale={int(width)}:-2,"
+          f"tile={columns}x{rows}:padding=6:margin=6:color=white,format=yuvj420p")
+    return [exe, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vf", vf, "-frames:v", "1", "-q:v", "4", out]
 
 
 def summarize_labels(labels: list[str], limit: int = 25, width: int = 60) -> str:

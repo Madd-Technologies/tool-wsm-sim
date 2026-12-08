@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import Config, SimError, Simulator, format_ui
+from .core import Config, SimError, Simulator, format_timeline, format_ui
 from .flow import load_flow, run_flow
 
 KEYS_HELP = "return, escape, delete, tab, space, up, down, left, right, home, end, pageup, pagedown, or a combo like cmd+a"
@@ -70,6 +70,21 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--text", help="only labels containing this")
     u.add_argument("--role", help="only this role, e.g. Button")
     cmd("audit", "accessibility check: missing labels, small touch targets, shared labels")
+    se = cmd("settle", "wait until the screen stops changing, then save that screenshot")
+    se.add_argument("-o", "--output", default="settled.png")
+    se.add_argument("--timeout", type=float, default=5)
+    se.add_argument("--max-width", type=int)
+    wa = cmd("watch", "report what appears and disappears on screen over a few seconds")
+    wa.add_argument("seconds", nargs="?", type=float, default=3)
+    wa.add_argument("--interval", type=int, default=250, help="ms between samples")
+    wa.add_argument("--tap", metavar="LABEL", help="tap this after the first sample, to see what it does")
+    bu = cmd("burst", "record a few seconds and save one contact sheet of evenly spaced frames (needs ffmpeg)")
+    bu.add_argument("seconds", nargs="?", type=float, default=2)
+    bu.add_argument("-o", "--output", default="burst.jpg")
+    bu.add_argument("--frames", type=int, default=12)
+    bu.add_argument("--columns", type=int, default=4)
+    bu.add_argument("--width", type=int, default=260, help="width of each frame in pixels")
+    bu.add_argument("--tap", metavar="LABEL", help="tap this once recording starts")
 
     # touch and keys
     t = cmd("tap", "tap an element by label, or a point with --x/--y")
@@ -195,6 +210,21 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         if args.json:
             return issues
         return [f'{i["issue"]}: {i["role"]} "{i["label"]}" at {i["x"]},{i["y"]} ({i["detail"]})' for i in issues] or "no issues found"
+    if c == "settle":
+        r = sim.settle(args.timeout, args.max_width, args.output.lower().endswith((".jpg", ".jpeg")))
+        Path(args.output).write_bytes(r.pop("image"))
+        r["saved"] = str(Path(args.output).resolve())
+        return r if args.json else (f'{"settled" if r["stable"] else "still moving"} after {r["seconds"]} s '
+                                    f'({r["frames"]} frames): {r["saved"]}')
+    if c == "watch":
+        w = sim.watch(args.seconds, args.interval, args.tap)
+        return w if args.json else format_timeline(w)
+    if c == "burst":
+        r = sim.burst(args.seconds, args.frames, args.columns, args.width, args.tap)
+        Path(args.output).write_bytes(r.pop("image"))
+        r["saved"] = str(Path(args.output).resolve())
+        return r if args.json else (f'{r["frames"]} frames ({r["columns"]}x{r["rows"]}, left to right) at '
+                                    + ", ".join(f"{t}s" for t in r["times"]) + f': {r["saved"]}')
     if c == "tap":
         if args.double:
             return sim.double_tap(args.label, args.x, args.y, args.index)
