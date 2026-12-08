@@ -59,6 +59,7 @@ or, from a clone, `pip install .`. You can also run it without installing: `pyth
 | Touch and keys | `tap` (by label or point, `--double`, `--long`), `swipe`, `scroll` (`--to TEXT`), `type`, `key` (combos such as `cmd+a`), `home`, `rotate`, `shake` | `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_hardware` |
 | Waiting and checking | `wait` (`--gone`), `assert` (`--not`) | `sim_wait_for` |
 | Watching the screen | `settle`, `watch` (`--tap`), `burst` (`--tap`) | `sim_settle`, `sim_watch`, `sim_burst` |
+| Network, speed, live view | `network start` / `show` / `stop`, `perf`, `launch-time`, `live` | `sim_network`, `sim_perf`, `sim_launch_time`, `sim_live` |
 | Device states | `settings` (light or dark, Dynamic Type, Increase Contrast, GPS location, a demo status bar, autocorrect), `privacy` (grant, revoke or reset permissions), `push`, `biometric` (Face ID / Touch ID), `clipboard`, `add-media` | `sim_settings`, `sim_privacy`, `sim_push`, `sim_biometric`, `sim_clipboard`, `sim_add_media` |
 | Evidence | `record start` / `record stop -o run.mp4` | `sim_record` |
 | App internals | `app-data files`, `defaults`, `pull`, `container`, `console`, `crashes` | `sim_app_data` |
@@ -108,6 +109,20 @@ An AI model can't watch video, but these three tools give it the frames it needs
 wsm-sim tap "Save"; wsm-sim settle -o saved.png
 wsm-sim watch 4 --tap "Save"          # 0.25s + StaticText: Saving... / 1.10s - StaticText: Saving...
 wsm-sim burst 1.5 --tap "Open" --frames 9 --columns 3 -o open-animation.jpg
+```
+
+## Network, speed and a live view
+
+- **`network start | show | stop`** logs every connection the guest makes, the simulator's apps included: the host name, bytes each way, how long it lasted and which process made it. It's passive (tcpdump in the guest): nothing is routed through a proxy and no setting changes. No content is kept. Host names come from the TLS server name and from DNS answers, and plain HTTP adds the method, the path without its query string, and the status code. Use it to tell a broken screen apart from a failed or missing API call. Filter with `--bundle`, `--app` or `--host`. It stops by itself after `--minutes` (default 15, at most 60), and `stop` adds the connections still open. It needs passwordless `sudo` in the guest, which WSM's guest has. QUIC (HTTP/3) connections show their host from DNS, since their server name is encrypted.
+- **`perf BUNDLE`** samples a running app's CPU (100% is one full core, from the CPU time used between samples, at a resolution of 0.01 s of CPU) and its resident memory, for example while a flow runs, to catch a busy loop, a leak or a slow screen.
+- **`launch-time BUNDLE --runs 3`** restarts the app and times, from screenshots, its first frame and when the screen stops changing, with medians. It is accurate to about the 0.3 s between screenshots. It restarts the app, so don't use it while someone else is using that app.
+- **`live`** serves a page at `http://127.0.0.1:8765/` that shows the device screen about three times a second and each action as it happens, from any wsm-sim process (CLI or MCP), with taps and swipes drawn where they land. Typed text is never shown, only its length. Frames are only taken while the page is open. The MCP tool `sim_live` starts it inside the MCP server and returns the link to hand to a person.
+
+```powershell
+wsm-sim network start; wsm-sim tap "Refresh"; wsm-sim network stop --bundle com.example.app
+wsm-sim perf com.example.app --seconds 20
+wsm-sim launch-time com.example.app --runs 5
+wsm-sim live --open
 ```
 
 ## Flows
@@ -195,6 +210,7 @@ open("shot.png", "wb").write(sim.screenshot())
 - **The guest blocks some folders.** macOS privacy protection stops SSH from reading the guest's Desktop, Documents and Downloads. wsm-sim works in `/tmp/wsm-sim`.
 - **Shared simulator.** Every session that drives the same simulator sees the same screen. Coordinate between agents and people before tapping. `erase`, `biometric`, `privacy` and `settings` change the device for everyone.
 - **Face ID and Touch ID** use the Simulator's own notifications. `enroll` first, then `match` or `fail` while the app is asking.
+- **Action log.** Taps, swipes, keys, launches and URLs opened go to `actions.jsonl` in `%LOCALAPPDATA%\wsm-sim` (`~/.wsm-sim` elsewhere, or `WSM_SIM_HOME`), which the live view reads. It keeps the last 200 entries and never the text typed.
 - **Never force-kill QEMU** to stop the VM. Quit it from WSM.
 
 ## License
