@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wsm-sim"
-version = "0.4.0"
+version = "0.5.0"
 description = "Drive the iOS Simulator inside WSM's macOS VM from Windows, for people and AI agents (CLI + MCP server)."
 readme = "README.md"
 license = { file = "LICENSE" }

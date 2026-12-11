@@ -6,11 +6,12 @@ import tempfile
 import unittest
 import urllib.request
 
-from wsm_sim import flow
+from wsm_sim import compare, flow
 from wsm_sim.cli import build_parser
-from wsm_sim.core import (SimError, Simulator, audit_elements, burst_command, describe_action, diff_samples,
-                          filter_requests, format_requests, format_timeline, format_ui, log_action, parse_perf,
-                          summarize_labels, summarize_launches, summarize_perf)
+from wsm_sim.core import (Config, SimError, Simulator, audit_elements, baseline_path, burst_command, describe_action,
+                          diff_samples, filter_requests, format_compare, format_requests, format_timeline, format_ui,
+                          labels_in, list_baselines, log_action, parse_perf, status_bar_points, summarize_labels,
+                          summarize_launches, summarize_perf)
 from wsm_sim.mcp import TOOLS, Server
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
@@ -90,6 +91,15 @@ class FakeSim:
 
     def watch(self, seconds=3, interval_ms=250, tap=None):
         return {"tapped": tap, "samples": 3, "seconds": seconds, "start": [], "timeline": []}
+
+    def compare(self, name, *a, **k):
+        self.calls.append(("compare", (name,) + a, k))
+        return {"passed": name == "good", "changed_percent": 0.0 if name == "good" else 1.5, "changed_pixels": 9,
+                "regions": [] if name == "good" else [{"x": 1, "y": 2, "w": 3, "h": 4, "labels": ["OK"]}],
+                "stable": True, "image": PNG}
+
+    def baseline_save(self, name, *a, **k):
+        return {"path": name + ".png", "device": "iPhone 17 Pro", "pixels": [1206, 2622], "stable": True}
 
     def burst(self, seconds=2, frames=12, columns=4, width=260, tap=None):
         return {"image": PNG, "frames": frames, "columns": columns, "rows": 3, "times": [0.0], "video_bytes": 1}
@@ -343,7 +353,8 @@ class Mcp(unittest.TestCase):
                 "sim_run_flow": {"steps": [{"assert": "OK"}]}, "sim_screenshot": {"full": True},
                 "sim_settle": {}, "sim_watch": {}, "sim_burst": {},
                 "sim_network": {"action": "show", "host": "example"}, "sim_perf": {"bundle": "b"},
-                "sim_launch_time": {"bundle": "b"}, "sim_live": {"action": "stop"}}
+                "sim_launch_time": {"bundle": "b"}, "sim_live": {"action": "stop"},
+                "sim_compare": {"action": "check", "name": "good"}}
         for t in TOOLS:
             r = self.rpc("tools/call", {"name": t["name"], "arguments": args.get(t["name"], {})})["result"]
             self.assertFalse(r["isError"], (t["name"], r))
@@ -372,6 +383,187 @@ class Mcp(unittest.TestCase):
         self.assertEqual(r["content"][1]["type"], "image")
 
 
+def solid(w, h, colour=(240, 240, 240)):
+    return bytearray(bytes(colour) * (w * h))
+
+
+def paint(img, w, x, y, rw, rh, colour=(20, 90, 200)):
+    for yy in range(y, y + rh):
+        for xx in range(x, x + rw):
+            img[(yy * w + xx) * 3:(yy * w + xx) * 3 + 3] = bytes(colour)
+
+
+def filtered_png(w, h, rgb, ft):
+    """A PNG whose rows all use one filter type, to check the decoder's unfiltering."""
+    import struct, zlib
+    stride, bpp, rows, prev = w * 3, 3, [], bytes(w * 3)
+    for y in range(h):
+        line = rgb[y * stride:(y + 1) * stride]
+        out = bytearray(stride)
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b, c = prev[i], (prev[i - bpp] if i >= bpp else 0)
+            pred = [0, a, b, (a + b) >> 1, compare._paeth(a, b, c)][ft]
+            out[i] = (line[i] - pred) & 255
+        rows.append(bytes([ft]) + bytes(out))
+        prev = line
+    chunk = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d) & 0xFFFFFFFF)
+    return (compare.SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
+class FakeGuest:
+    def __init__(self, files, dims):
+        self.files, self.dims, self.put_paths = files, dims, []
+
+    def run(self, cmd, **k):
+        if cmd.startswith("test -f"):
+            return "no"
+        return f"{self.dims[0]}\n{self.dims[1]}\ndone\n"
+
+    def put(self, data, remote):
+        self.put_paths.append(remote)
+
+    def fetch(self, remote):
+        return self.files["base" if "cmp-base" in remote else "now"]
+
+
+class Compare(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.old = os.environ.get("WSM_SIM_HOME")
+        os.environ["WSM_SIM_HOME"] = self.home.name
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("WSM_SIM_HOME", None)
+        else:
+            os.environ["WSM_SIM_HOME"] = self.old
+        self.home.cleanup()
+
+    def test_png_round_trip_and_every_filter(self):
+        w, h = 7, 5
+        img = bytearray((x * 37 + y * 11 + c * 5) % 256 for y in range(h) for x in range(w) for c in range(3))
+        self.assertEqual(compare.decode_png(compare.encode_png(w, h, img)), (w, h, img))
+        for ft in range(5):
+            self.assertEqual(compare.decode_png(filtered_png(w, h, img, ft))[2], img, ft)
+
+    def test_identical_screens_match(self):
+        a = solid(64, 64)
+        r = compare.diff(a, bytearray(a), 64, 64)
+        self.assertEqual((r["changed"], r["percent"], r["regions"]), (0, 0.0, []))
+
+    def test_a_moved_block_is_one_region_and_ignored_areas_never_count(self):
+        w, h = 100, 200
+        a, b = solid(w, h), solid(w, h)
+        paint(b, w, 40, 100, 20, 10)      # a new block
+        paint(b, w, 10, 2, 30, 8)         # the clock changing, inside the ignored band
+        b[(150 * w + 90) * 3] = 0         # one speck: resampling noise, not a change
+        r = compare.diff(a, b, w, h, ignore=[[0, 0, w, 20]])
+        self.assertEqual(r["changed"], 200)
+        self.assertEqual(r["regions"], [(40, 96, 24, 16)])
+        self.assertEqual(r["mask"][5 * w + 15], 2)
+        self.assertEqual(r["mask"][150 * w + 90], 0)
+        pic = compare.picture(a, b, w, h, r)
+        self.assertEqual(compare.decode_png(pic)[:2], (w * 3 + compare.GAP * 2, h))
+
+    def test_nearby_changes_join_and_far_ones_stay_apart(self):
+        w, h = 200, 200
+        a, b = solid(w, h), solid(w, h)
+        paint(b, w, 10, 10, 6, 6)
+        paint(b, w, 30, 10, 6, 6)     # one cell gap: same line of text
+        paint(b, w, 150, 150, 10, 10)
+        r = compare.diff(a, b, w, h)
+        self.assertEqual(len(r["regions"]), 2)
+
+    def test_tolerance_ignores_faint_shifts(self):
+        a = solid(32, 32)
+        b = solid(32, 32, (250, 245, 236))
+        self.assertEqual(compare.diff(a, b, 32, 32)["changed"], 0)
+        self.assertGreater(compare.diff(a, b, 32, 32, tolerance=5)["changed"], 0)
+
+    def test_status_bar_band(self):
+        self.assertEqual(status_bar_points(402, 874), 62)
+        self.assertEqual(status_bar_points(375, 667), 20)
+        self.assertEqual(status_bar_points(874, 402), 0)
+        self.assertEqual(status_bar_points(1032, 1376), 24)
+
+    def test_labels_in_a_region(self):
+        els = [el("Button", "Save", x=150, y=315, w=60, h=30), el("Other", "Whole screen", x=600, y=1300, w=1206, h=2622),
+               el("Button", "Far", x=900, y=2000)]
+        self.assertEqual(labels_in(els, [120, 288, 72, 48]), ["Save", "Whole screen"])
+
+    def test_baseline_names(self):
+        self.assertTrue(str(baseline_path("home", new=True)).endswith("home.png"))
+        with self.assertRaises(SimError):
+            baseline_path("../x", new=True)
+        with self.assertRaises(SimError) as e:
+            baseline_path("missing")
+        self.assertIn("save one first", str(e.exception))
+
+    def make_sim(self, base_small, now_small, dims=(300, 600)):
+        sim = Simulator(Config())
+        sim.g = FakeGuest({"base": compare.encode_png(100, 200, base_small), "now": compare.encode_png(100, 200, now_small)}, dims)
+        sim.device = lambda *a: {"name": "iPhone 17 Pro", "udid": "U", "runtime": "iOS 26.5"}
+        sim._settle_remote = lambda timeout=5: {"stable": True, "path": "/tmp/wsm-sim/settle-U-0.png", "seconds": 0.6, "frames": 2}
+        sim.scale = lambda: 3.0
+        sim.ui = lambda *a, **k: {"elements": [el("Button", "Save", x=150, y=315, w=60, h=30)]}
+        return sim
+
+    def test_simulator_compare_end_to_end(self):
+        path = baseline_path("home", new=True)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(compare.encode_png(300, 600, solid(300, 600)))
+        now = solid(100, 200)
+        paint(now, 100, 40, 100, 20, 10)
+        sim = self.make_sim(solid(100, 200), now)
+        r = sim.compare("home")
+        self.assertFalse(r["passed"])
+        self.assertEqual(r["regions"], [{"x": 120, "y": 288, "w": 72, "h": 48, "labels": ["Save"]}])
+        self.assertIn("1. 120,288 72x48; holds \"Save\"", format_compare(r, "home"))
+        self.assertTrue(sim.g.put_paths[0].startswith("/tmp/wsm-sim/base-"))
+        self.assertTrue(self.make_sim(solid(100, 200), solid(100, 200)).compare("home")["passed"])
+        with self.assertRaises(SimError) as e:
+            self.make_sim(solid(100, 200), now, dims=(600, 300)).compare("home")
+        self.assertIn("same device and orientation", str(e.exception))
+        self.assertEqual([b["name"] for b in list_baselines()], ["home"])
+
+    def test_refs_follow_the_element(self):
+        sim = Simulator(Config())
+        sim.device = lambda *a: {"name": "iPhone 17 Pro", "udid": "U"}
+        sim.agent = lambda *a, **k: {"ok": True, "screen": {"pixels": {"w": 1206, "h": 2622}},
+                                     "elements": [el("Button", "Edit", x=100, y=200), el("Button", "Edit", x=100, y=900)]}
+        sim.scale = lambda: 3.0
+        listed = sim.ui(remember=True)["elements"]
+        self.assertEqual([e["ref"] for e in listed], ["e1", "e2"])
+        self.assertIn("e2 100,900", format_ui({"elements": listed}))
+        sim.agent = lambda *a, **k: {"ok": True, "screen": {"pixels": {"w": 1206, "h": 2622}},
+                                     "elements": [el("Button", "Edit", x=100, y=260), el("Button", "Edit", x=100, y=960)]}
+        self.assertEqual(sim.resolve_ref("e2"), (100, 960))
+        with self.assertRaises(SimError):
+            sim.resolve_ref("e9")
+        sim.agent = lambda *a, **k: {"ok": True, "screen": {"pixels": {"w": 1206, "h": 2622}}, "elements": []}
+        with self.assertRaises(SimError) as e:
+            sim.resolve_ref("@e1")
+        self.assertIn("no longer on screen", str(e.exception))
+
+    def test_mcp_compare(self):
+        server = Server(sim=FakeSim())
+        call = lambda a: server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": "sim_compare", "arguments": a}})["result"]
+        r = call({"action": "check", "name": "bad"})
+        self.assertIn("Differs", r["content"][0]["text"])
+        self.assertEqual(r["content"][-1]["type"], "image")
+        self.assertIn("Saved the screen", call({"action": "save", "name": "home"})["content"][0]["text"])
+        self.assertIn("no saved screens", call({"action": "list"})["content"][0]["text"])
+        self.assertTrue(call({"action": "check"})["isError"])
+
+    def test_flow_compare_step_fails_the_flow(self):
+        report = flow.run_flow(FakeSim(), [{"compare": "good"}, {"compare": "bad"}])
+        self.assertEqual(report["failed_step"], 2)
+        self.assertIn("Differs", report["steps"][1]["error"])
+
+
 class Cli(unittest.TestCase):
     def test_every_command_parses(self):
         p = build_parser()
@@ -381,7 +573,9 @@ class Cli(unittest.TestCase):
                      ["app-data", "pull", "com.example", "Library/x.plist"], ["flow", "f.json"], ["erase", "--yes"],
                      ["launch", "com.example", "--env", "A=1", "--capture"], ["launch", "com.example", "--keep"],
                      ["settings", "--autocorrect", "off"], ["settle", "--max-width", "400"], ["watch", "4", "--tap", "Save"],
-                     ["burst", "1.5", "--frames", "9", "--columns", "3", "-o", "b.jpg"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"]):
+                     ["burst", "1.5", "--frames", "9", "--columns", "3", "-o", "b.jpg"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"],
+                     ["compare", "save", "home"], ["compare", "check", "home", "--ignore", "0,0,10,10", "--ignore-label", "Updated", "--threshold", "0.5"],
+                     ["compare", "list"], ["tap", "--ref", "e3"]):
             p.parse_args(argv)
 
 

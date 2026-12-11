@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -62,6 +63,70 @@ def state_dir() -> Path:
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "wsm-sim"
     return Path.home() / ".wsm-sim"
+
+
+def baseline_path(name: str, new: bool = False) -> Path:
+    """A saved screen: a short name kept under the state folder, or the path of any PNG."""
+    name = str(name).strip()
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", name) and not name.lower().endswith(".png"):
+        path = state_dir() / "baselines" / f"{name}.png"
+    elif new:
+        raise SimError("a saved screen's name is letters, digits, dots, dashes and underscores (up to 80)")
+    else:
+        path = Path(name).expanduser()
+    if not new and not path.exists():
+        have = ", ".join(b["name"] for b in list_baselines()) or "none yet"
+        raise SimError(f'no saved screen "{name}" (saved: {have}); save one first')
+    return path
+
+
+def list_baselines() -> list[dict]:
+    d = state_dir() / "baselines"
+    out = []
+    for p in sorted(d.glob("*.png")) if d.exists() else []:
+        meta = {}
+        if p.with_suffix(".json").exists():
+            try:
+                meta = json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        out.append({"name": p.stem, "device": meta.get("device"), "pixels": meta.get("pixels"),
+                    "saved": meta.get("saved")})
+    return out
+
+
+def delete_baseline(name: str) -> str:
+    path = baseline_path(name)
+    if path.parent != state_dir() / "baselines":
+        raise SimError("only saved screens kept by wsm-sim can be deleted here")
+    path.unlink()
+    path.with_suffix(".json").unlink(missing_ok=True)
+    return f'deleted saved screen "{path.stem}"'
+
+
+def status_bar_points(w: int, h: int) -> int:
+    """Height in points of the band holding the clock and battery: iPads 24, iPhones with a notch or
+    Dynamic Island 62 in portrait, older iPhones 20, and none for a phone in landscape."""
+    if min(w, h) >= 700:
+        return 24
+    if h > w:
+        return 62 if h >= 812 else 20
+    return 0
+
+
+def labels_in(elements: list[dict], box: list[float], limit: int = 6) -> list[str]:
+    """Labels of elements whose frame overlaps a box [x, y, w, h], smallest first (the most specific)."""
+    x, y, w, h = box
+    hits = []
+    for e in elements:
+        ex, ey = e["x"] - e.get("w", 0) / 2, e["y"] - e.get("h", 0) / 2
+        if ex < x + w and x < ex + e.get("w", 0) and ey < y + h and y < ey + e.get("h", 0) and e["label"].strip():
+            hits.append((e.get("w", 0) * e.get("h", 0), " ".join(e["label"].split())[:60]))
+    out: list[str] = []
+    for _, label in sorted(hits):
+        if label not in out:
+            out.append(label)
+    return out[:limit]
 
 
 def log_action(kind: str, **fields) -> None:
@@ -392,9 +457,11 @@ class Simulator:
             self._capture(u)
         return self._scale_cache[u]
 
-    def ui(self, all: bool = False, visible: bool = True, text: Optional[str] = None, role: Optional[str] = None) -> dict:
+    def ui(self, all: bool = False, visible: bool = True, text: Optional[str] = None, role: Optional[str] = None,
+           remember: bool = False) -> dict:
         """On-screen elements. all adds controls without a label; visible drops elements scrolled off screen;
-        text and role filter (text matches part of the label, case-insensitive)."""
+        text and role filter (text matches part of the label, case-insensitive). remember numbers the
+        elements e1, e2, ... and keeps that list, so tap(ref=...) can press one of them later."""
         r = self.agent("ui", *(["all"] if all else []), scale=self.scale())
         px = r["screen"].get("pixels") or {}
         els = r["elements"]
@@ -405,6 +472,16 @@ class Simulator:
         if role:
             els = [e for e in els if e["role"].lower() == role.lower()]
         r["elements"] = els
+        if remember:
+            for i, e in enumerate(els, 1):
+                e["ref"] = f"e{i}"
+            try:
+                d = state_dir()
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "last-ui.json").write_text(json.dumps(
+                    {"udid": self.device()["udid"], "at": round(time.time(), 1), "elements": els}), encoding="utf-8")
+            except OSError:
+                pass
         return r
 
     def find(self, text: str, role: Optional[str] = None) -> list[dict]:
@@ -413,14 +490,38 @@ class Simulator:
     # ---------- touch and keys ----------
 
     def tap(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None,
-            index: int = 0, role: Optional[str] = None, exact: bool = False) -> dict:
-        if label is not None:
+            index: int = 0, role: Optional[str] = None, exact: bool = False, ref: Optional[str] = None) -> dict:
+        if ref:
+            x, y = self.resolve_ref(ref)
+        elif label is not None:
             return self.agent("tap-label", label, str(index), role or "", "exact" if exact else "", scale=self.scale())
         if x is None or y is None:
             raise SimError("give a label, or both x and y")
         return self.agent("tap", str(x), str(y), scale=self.scale())
 
-    def _point(self, label: Optional[str], x: Optional[float], y: Optional[float], index: int = 0) -> tuple[float, float]:
+    def resolve_ref(self, ref: str) -> tuple[float, float]:
+        """Where an element from the last remembered ui list is now. It must still be on screen with the same
+        role and label; when several match, the one nearest its old place."""
+        ref = str(ref).strip().lstrip("@").lower()
+        try:
+            snap = json.loads((state_dir() / "last-ui.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise SimError("no element list to take refs from: read the screen with sim_ui first")
+        old = next((e for e in snap.get("elements", []) if e.get("ref") == ref), None)
+        if old is None:
+            raise SimError(f"no {ref} in the last sim_ui list (it had e1 to e{len(snap.get('elements', []))})")
+        if snap.get("udid") != self.device()["udid"]:
+            raise SimError("the last sim_ui list came from another device: read the screen again")
+        now = [e for e in self.ui(all=True)["elements"] if e["role"] == old["role"] and e["label"] == old["label"]]
+        if not now:
+            raise SimError(f'{ref} ({old["role"]} "{old["label"][:60]}") is no longer on screen: read the screen again')
+        best = min(now, key=lambda e: (e["x"] - old["x"]) ** 2 + (e["y"] - old["y"]) ** 2)
+        return best["x"], best["y"]
+
+    def _point(self, label: Optional[str], x: Optional[float], y: Optional[float], index: int = 0,
+               ref: Optional[str] = None) -> tuple[float, float]:
+        if ref:
+            return self.resolve_ref(ref)
         if label is not None:
             hits = self.find(label)
             exact = [e for e in hits if e["label"].lower() == label.lower()]
@@ -432,13 +533,14 @@ class Simulator:
             raise SimError("give a label, or both x and y")
         return x, y
 
-    def double_tap(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None, index: int = 0) -> dict:
-        px, py = self._point(label, x, y, index)
+    def double_tap(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None, index: int = 0,
+                   ref: Optional[str] = None) -> dict:
+        px, py = self._point(label, x, y, index, ref)
         return self.agent("double-tap", str(px), str(py), scale=self.scale())
 
     def long_press(self, label: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None,
-                   ms: int = 800, index: int = 0) -> dict:
-        px, py = self._point(label, x, y, index)
+                   ms: int = 800, index: int = 0, ref: Optional[str] = None) -> dict:
+        px, py = self._point(label, x, y, index, ref)
         return self.agent("long-press", str(px), str(py), str(int(ms)), scale=self.scale())
 
     def swipe(self, x1: float, y1: float, x2: float, y2: float, ms: int = 300) -> dict:
@@ -689,27 +791,113 @@ class Simulator:
         """Wait until the screen stops changing (two screenshots in a row are identical), then return that
         screenshot. Use after an action instead of a fixed sleep. Something that never stops moving (a spinner,
         a video) returns the last frame with stable=False when the timeout runs out."""
+        r = self._settle_remote(timeout)
+        path = r.pop("path")
+        if max_width or jpeg:
+            small = f"/tmp/wsm-sim/settle-{self.device()['udid']}-small." + ("jpg" if jpeg else "png")
+            opts = (f"-Z {int(max_width)} " if max_width else "") + ("-s format jpeg -s formatOptions 75 " if jpeg else "")
+            self.g.run(f"sips {opts}{path} --out {small} >/dev/null")
+            path = small
+        r["image"] = self.g.fetch(path)
+        return r
+
+    def _settle_remote(self, timeout: float = 5) -> dict:
+        """settle without fetching: the settled full-size screenshot stays in the guest at path."""
         u = self.device()["udid"]
         self._capture(u)  # makes sure the scale is known
-        tries = max(2, int(float(timeout) / 0.3) + 1)
+        # Three identical frames in a row: two can both catch the blank frame an app shows while it loads.
+        tries = max(3, int(float(timeout) / 0.3) + 1)
         d = "/tmp/wsm-sim"
         script = (
-            f'prev=""; n=0; for i in $(seq 1 {tries}); do f={d}/settle-{u}-$((i % 2)).png; '
+            f'prev=""; same=0; n=0; for i in $(seq 1 {tries}); do f={d}/settle-{u}-$((i % 2)).png; '
             f'xcrun simctl io {u} screenshot "$f" >/dev/null 2>&1 || continue; n=$i; h=$(md5 -q "$f"); '
-            f'if [ "$h" = "$prev" ]; then echo "stable $i $f"; exit 0; fi; prev=$h; last=$f; done; echo "moving $n $last"'
+            f'if [ "$h" = "$prev" ]; then same=$((same + 1)); else same=0; fi; '
+            f'if [ $same -ge 2 ]; then echo "stable $i $f"; exit 0; fi; prev=$h; last=$f; done; echo "moving $n $last"'
         )
         t = time.time()
         out = self.g.run(script, timeout=int(timeout) + 60).strip().split()
         elapsed = round(time.time() - t, 2)
         if len(out) < 3:
             raise SimError("could not take screenshots")
-        state, frames, path = out[0], int(out[1]), out[2]
-        if max_width or jpeg:
-            small = f"{d}/settle-{u}-small." + ("jpg" if jpeg else "png")
-            opts = (f"-Z {int(max_width)} " if max_width else "") + ("-s format jpeg -s formatOptions 75 " if jpeg else "")
-            self.g.run(f"sips {opts}{path} --out {small} >/dev/null")
-            path = small
-        return {"stable": state == "stable", "seconds": elapsed, "frames": frames, "image": self.g.fetch(path)}
+        return {"stable": out[0] == "stable", "seconds": elapsed, "frames": int(out[1]), "path": out[2]}
+
+    # ---------- comparing with a saved screen ----------
+
+    def baseline_save(self, name: str, settle: bool = True, timeout: float = 5) -> dict:
+        """Save the screen now (settled first) as the known-good capture for compare."""
+        path = baseline_path(name, new=True)
+        d = self.device()
+        st = self._settle_remote(timeout) if settle else {"stable": None, "path": self._capture(d["udid"])}
+        png = self.g.fetch(st["path"])
+        w, h = png_size(png)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(png)
+        meta = {"device": d["name"], "runtime": d.get("runtime"), "pixels": [w, h],
+                "saved": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "stable": st["stable"]}
+        path.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        return {"path": str(path), **meta}
+
+    def compare(self, name: str, ignore: list = (), ignore_labels: list = (), status_bar: bool = True,
+                tolerance: int = 32, threshold: float = 0.0, settle: bool = True, timeout: float = 5) -> dict:
+        """Compare the screen now with a saved capture (a name from baseline_save, or a PNG path).
+
+        Both are shrunk to about one pixel per point in the guest and compared on this computer. The status
+        bar (clock, battery, signal), the rectangles in ignore ([x, y, w, h] in screenshot pixels) and the
+        elements whose label contains a text in ignore_labels are left out. Returns the share of the screen
+        that changed, each changed region (screenshot pixels) with the labels found in it, and a picture:
+        saved | now | changes in red. passed means changed_percent <= threshold."""
+        from .compare import decode_png, diff, picture
+        path = baseline_path(name)
+        base = path.read_bytes()
+        bw, bh = png_size(base)
+        meta = {}
+        if path.with_suffix(".json").exists():
+            meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        u = self.device()["udid"]
+        st = self._settle_remote(timeout) if settle else {"stable": None, "path": self._capture(u)}
+        scale = self.scale()
+        sw, sh = max(1, round(bw / scale)), max(1, round(bh / scale))
+        digest = hashlib.sha256(base).hexdigest()[:12]
+        remote_base = f"/tmp/wsm-sim/base-{digest}.png"
+        if self.g.run(f"test -f {remote_base} && echo yes || echo no").strip() != "yes":
+            self.g.put(base, remote_base)
+        d = "/tmp/wsm-sim"
+        dims = self.g.run(
+            f"sips -g pixelWidth -g pixelHeight {st['path']} | awk '/pixel/ {{print $2}}'; "
+            f"sips -s format png -z {sh} {sw} {remote_base} --out {d}/cmp-base-{u}.png >/dev/null && "
+            f"sips -s format png -z {sh} {sw} {st['path']} --out {d}/cmp-now-{u}.png >/dev/null && echo done").split()
+        if dims[:2] != [str(bw), str(bh)]:
+            was = f" ({meta['device']})" if meta.get("device") else ""
+            raise SimError(f"the saved screen is {bw}x{bh}{was} but this screen is {'x'.join(dims[:2])}: "
+                           "compare needs the same device and orientation")
+        if dims[-1:] != ["done"]:
+            raise SimError("could not shrink the screenshots in the guest")
+        _, _, a = decode_png(self.g.fetch(f"{d}/cmp-base-{u}.png"))
+        _, _, b = decode_png(self.g.fetch(f"{d}/cmp-now-{u}.png"))
+        f = bw / sw  # screenshot pixels per comparison pixel
+        masks = [[v / f for v in r] for r in ignore]
+        if status_bar:
+            masks.append([0, 0, sw, status_bar_points(sw, sh)])
+        elements = None
+        if ignore_labels:
+            elements = self.ui()["elements"]
+            for e in elements:
+                if any(t.lower() in e["label"].lower() for t in ignore_labels):
+                    masks.append([(e["x"] - e["w"] / 2) / f, (e["y"] - e["h"] / 2) / f, e["w"] / f, e["h"] / f])
+        r = diff(a, b, sw, sh, masks, int(tolerance))
+        image = picture(a, b, sw, sh, r)
+        found = []
+        if r["regions"]:
+            if elements is None:
+                elements = self.ui()["elements"]
+            for x, y, w, h in r["regions"]:
+                box = [round(x * f), round(y * f), round(w * f), round(h * f)]
+                found.append({"x": box[0], "y": box[1], "w": box[2], "h": box[3],
+                              "labels": labels_in(elements, box)})
+        return {"passed": r["percent"] <= float(threshold), "changed_percent": r["percent"],
+                "changed_pixels": round(r["changed"] * f * f), "regions": found, "stable": st["stable"],
+                "baseline": str(path), "baseline_device": meta.get("device"), "image": image,
+                "compared_at": [sw, sh]}
 
     def watch(self, seconds: float = 3, interval_ms: int = 250, tap: Optional[str] = None) -> dict:
         """Sample the screen's elements for a few seconds and report what appeared and disappeared, and when.
@@ -1118,10 +1306,32 @@ def format_ui(ui: dict) -> str:
         label = e["label"].replace("\n", " ")
         if len(label) > 160:
             label = label[:157] + "..."
-        lines.append(f'{e["x"]},{e["y"]} {e["role"]} "{label}"{acts}')
+        ref = f'{e["ref"]} ' if e.get("ref") else ""
+        lines.append(f'{ref}{e["x"]},{e["y"]} {e["role"]} "{label}"{acts}')
     px = ui.get("screen", {}).get("pixels")
     head = f"screen {px['w']}x{px['h']} px" if px else "screen"
-    return head + f", {len(lines)} elements (x,y = centre in screenshot pixels)\n" + "\n".join(lines)
+    refs = "; eN = ref for tap" if any(e.get("ref") for e in ui["elements"]) else ""
+    return head + f", {len(lines)} elements (x,y = centre in screenshot pixels{refs})\n" + "\n".join(lines)
+
+
+def format_compare(r: dict, name: str) -> str:
+    """One paragraph and a line per region, for people and agents."""
+    if r["passed"] and not r["regions"]:
+        head = f'Matches "{name}": nothing changed'
+    elif r["passed"]:
+        head = f'Matches "{name}" within the threshold: {r["changed_percent"]}% changed'
+    else:
+        head = f'Differs from "{name}": {r["changed_percent"]}% of the screen changed'
+    if r["regions"]:
+        head += f' in {len(r["regions"])} region{"s" if len(r["regions"]) != 1 else ""} (x,y wxh in screenshot pixels):'
+    lines = [head + ("" if r["regions"] else ".")]
+    for i, g in enumerate(r["regions"], 1):
+        near = ("; holds " + ", ".join(f'"{t}"' for t in g["labels"])) if g["labels"] else ""
+        lines.append(f'{i}. {g["x"]},{g["y"]} {g["w"]}x{g["h"]}{near}')
+    if r.get("stable") is False:
+        lines.append("The screen was still moving, so some changes may be motion; sim_settle and compare again.")
+    lines.append("Picture: saved | now | changes (red changed, blue ignored, yellow boxes).")
+    return "\n".join(lines)
 
 
 def png_size(png: bytes) -> tuple[int, int]:
