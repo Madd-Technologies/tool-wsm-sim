@@ -1,6 +1,6 @@
 # wsm-sim
 
-Drive the iOS Simulator inside [WSM](https://github.com/mxhm11cr/WSM)'s macOS VM from Windows: install builds, launch apps, take screenshots, read what's on screen, and tap, swipe and type. You can use it two ways:
+Drive the iOS Simulator inside [WSM](https://github.com/mxhm11cr/WSM)'s macOS VM from Windows: install builds, launch apps, take screenshots, read what's on screen, tap, swipe and type, check a screen against a saved good one, and watch network traffic and speed. It also manages apps on a real iPhone or iPad plugged in over USB. You can use it two ways:
 
 - **`wsm-sim`**, a command line for people and scripts.
 - **An MCP server** (`wsm-sim mcp`), so AI coding agents such as Claude Code, Codex, Antigravity and Cursor can test iOS apps themselves.
@@ -27,8 +27,9 @@ Windows host                          macOS guest (WSM)
 1. **WSM running with macOS up.** WSM shuts macOS down when no Mac app is open, so keep one open (the Simulator window counts).
 2. **Xcode and an iOS simulator runtime in the guest.** On Intel or AMD hosts the guest is x86_64, and Xcode 27 and later run only on Apple silicon, so use **Xcode 26.x** with its matching iOS runtime (Xcode > Settings > Components).
 3. **Accessibility access for SSH.** In the guest, open System Settings > Privacy & Security > Accessibility, add `/usr/libexec/sshd-keygen-wrapper` (press ⌘⇧G in the file picker to type the path), and turn it on. Without it, `ui`, `tap`, `swipe` and `type` fail, but screenshots and installs still work.
-4. **A simulator build of your app** that includes x86_64 code. Expo/EAS builds with `"ios": {"simulator": true}` are universal and work. Device builds (`.ipa`) do not run in the Simulator.
+4. **A simulator build of your app** that includes x86_64 code. Expo/EAS builds with `"ios": {"simulator": true}` are universal and work. Device builds (`.ipa`) do not run in the Simulator; install them on a real device with `phone install`.
 5. **OpenSSH on the host.** It's built into Windows 10 and later.
+6. **Optional:** ffmpeg on the host for `burst`, and a WSM version with USB device forwarding (and UsbDk) for `phone`.
 
 The tool finds WSM's guest key at `%LOCALAPPDATA%\Programs\WSM\runtime\config\guest\id_ed25519`. Override anything with environment variables:
 
@@ -70,15 +71,16 @@ or, from a clone, `pip install .`. You can also run it without installing: `pyth
 ## Command line
 
 ```powershell
-wsm-sim doctor                       # checks SSH, Xcode, runtime, Accessibility, booted device
+wsm-sim doctor                       # checks SSH, Xcode, runtime, Accessibility, booted device, USB devices
 wsm-sim boot "iPhone 17 Pro"         # the first boot of a runtime can take 20 minutes in a VM
 wsm-sim install .\MyApp.tar.gz       # .app folder, .tar.gz, .zip, or an https URL
 wsm-sim launch com.example.myapp --env UITEST=1 --capture
 wsm-sim launch com.example.myapp --keep    # back to the front without restarting
 wsm-sim screenshot -o home.png       # or -o home.jpg --max-width 600 for a small copy
-wsm-sim ui                           # x,y role "label" [press]
+wsm-sim ui                           # e1 x,y role "label" [press]
 wsm-sim tap "Settings"               # by accessibility label (exact first, then substring)
 wsm-sim tap "Delete" --role Button --index 1
+wsm-sim tap --ref e4                 # the 4th element of the last `ui` list
 wsm-sim tap --x 600 --y 1200         # or by screenshot pixel
 wsm-sim tap "Photo" --long           # long-press; --double for a double tap
 wsm-sim scroll --to "Privacy Policy" # scroll until it's on screen
@@ -95,6 +97,8 @@ wsm-sim app-data console com.example.myapp
 wsm-sim app-data crashes com.example.myapp --latest
 wsm-sim audit                        # missing labels, touch targets under 44 pt, shared labels
 wsm-sim flow checkout.json --out shots
+wsm-sim compare save home; wsm-sim compare check home
+wsm-sim phone list                   # iPhones and iPads plugged in over USB
 ```
 
 Add `--json` to any command for machine-readable output, and `--device NAME|UDID` to target a specific device. With several devices booted, each command drives that device's own window.
@@ -182,7 +186,7 @@ The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_pr
 
 ## MCP server
 
-The server speaks MCP over stdio and needs no dependencies. Its tools are listed in the table above. A few choices keep it cheap for agents:
+The server speaks MCP over stdio and needs no dependencies. Its 39 tools are listed in the table above. A few choices keep it cheap for agents:
 
 - `sim_ui` returns a compact table by default, about a third the size of the JSON. Each element has a ref (`e1`, `e2`, ...), and `sim_tap ref=e3` presses exactly that element, even one with no label or a label it shares with others. The ref is checked against the screen when used: if the element has gone, the tap fails instead of pressing whatever is there now.
 - The action tools take `observe: true`, which returns the next screen's elements with the result, so an agent needs no separate `sim_ui` call.
@@ -233,7 +237,13 @@ sim.launch("com.example.myapp")
 sim.wait_for("Sign in")
 sim.tap("Sign in")
 open("shot.png", "wb").write(sim.screenshot())
+print(sim.compare("home")["changed_percent"])   # after sim.baseline_save("home") on a good run
+
+from wsm_sim.phones import Phones
+print(Phones(sim).list())                      # iPhones and iPads attached over USB
 ```
+
+Every release is listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Notes and limits
 
