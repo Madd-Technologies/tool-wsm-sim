@@ -97,6 +97,15 @@ def build_parser() -> argparse.ArgumentParser:
     co.add_argument("--tolerance", type=int, default=32, help="colour difference per channel to ignore, 0-255")
     co.add_argument("--threshold", type=float, default=0.0, help="percent of the screen allowed to change")
 
+    ph = cmd("phone", "real iPhones and iPads plugged into the PC and passed to the Mac: list, info, apps, install, uninstall, launch, terminate, pull")
+    ph.add_argument("action", choices=["list", "info", "apps", "install", "uninstall", "launch", "terminate", "pull"])
+    ph.add_argument("target", nargs="?", help="bundle id (launch, terminate, uninstall, pull) or build path (install: .ipa or .app)")
+    ph.add_argument("path", nargs="?", help="pull: file path inside the app's data container")
+    ph.add_argument("--on", metavar="DEVICE", help="device name, UDID or id (default: the first attached)")
+    ph.add_argument("--all", action="store_true", help="apps: include Apple's and system apps")
+    ph.add_argument("--keep", action="store_true", help="launch: bring a running app forward instead of restarting it")
+    ph.add_argument("-o", "--output", help="pull: where to save the file")
+
     # network, speed, live view
     ne = cmd("network", "log the simulator's network connections, watched passively in the guest (hosts and sizes, no content)")
     ne.add_argument("action", choices=["start", "show", "stop"])
@@ -258,6 +267,33 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         r["saved"] = str(Path(args.output).resolve())
         return r if args.json else (f'{r["frames"]} frames ({r["columns"]}x{r["rows"]}, left to right) at '
                                     + ", ".join(f"{t}s" for t in r["times"]) + f': {r["saved"]}')
+    if c == "phone":
+        from .phones import Phones, format_devices
+        ph, act = Phones(sim), args.action
+        if act == "list":
+            r = ph.list()
+            return r if args.json else format_devices(r)
+        if act == "info":
+            return ph.info(args.on)
+        if act == "apps":
+            r = ph.apps(args.on, args.all)
+            return r if args.json else [f'{a["bundle"]}  {a["name"]} {a["version"] or ""}'.rstrip() for a in r] or "no apps"
+        if not args.target:
+            raise SimError(f"phone {act} needs a " + ("build path" if act == "install" else "bundle id"))
+        if act == "install":
+            return ph.install(args.target, args.on)
+        if act == "uninstall":
+            return ph.uninstall(args.target, args.on)
+        if act == "launch":
+            return ph.launch(args.target, args.on, not args.keep)
+        if act == "terminate":
+            return ph.terminate(args.target, args.on)
+        if not args.path:
+            raise SimError("phone pull needs a bundle id and a path inside its data container")
+        data = ph.pull(args.target, args.path, args.on)
+        out = Path(args.output or Path(args.path).name)
+        out.write_bytes(data)
+        return f"saved {len(data)} bytes to {out.resolve()}"
     if c == "compare":
         if args.action == "list":
             rows = list_baselines()
