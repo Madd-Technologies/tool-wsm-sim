@@ -6,7 +6,8 @@
       {"tap": "Email"}, {"type": "demo@example.com"}, {"key": "return"},
       {"scroll_to": "Terms"},
       {"assert": "Welcome"},
-      {"screenshot": "home"}
+      {"screenshot": "home"},
+      {"compare": "home", "ignore_labels": ["Updated"]}
     ]
 
 Each step has one action key. Its value is the main argument; other keys are
@@ -65,7 +66,23 @@ def _actions(sim: Simulator, shots: list, out: Optional[Path]) -> dict[str, Call
         lat, lon = _xy(v) or (None, None)
         return sim.location(lat, lon)
 
+    def compare(v, o):
+        r = sim.compare(str(v), o.get("ignore") or [], o.get("ignore_labels") or [], o.get("status_bar", True) is not False,
+                        int(o.get("tolerance", 32)), float(o.get("threshold", 0)))
+        image = r.pop("image")
+        if out:
+            out.mkdir(parents=True, exist_ok=True)
+            path = out / f"compare-{v}.png"
+            path.write_bytes(image)
+            shots.append(str(path))
+        if not r["passed"]:
+            from .core import format_compare
+            raise SimError(format_compare(r, str(v)))
+        return f"matches {v}"
+
     return {
+        "baseline": lambda v, o: sim.baseline_save(str(v))["path"],
+        "compare": compare,
         "launch": lambda v, o: sim.launch(str(v), o.get("args") or [], o.get("env"), bool(o.get("capture")),
                                           restart=o.get("restart", True) is not False),
         "terminate": lambda v, o: sim.terminate(str(v)),
@@ -104,7 +121,7 @@ ACTIONS = sorted([
     "launch", "terminate", "open_url", "tap", "double_tap", "long_press", "type", "key", "swipe", "scroll",
     "scroll_to", "wait", "wait_gone", "assert", "assert_not", "screenshot", "sleep", "home", "rotate", "shake",
     "appearance", "content_size", "location", "privacy", "push", "biometric", "clipboard", "status_bar",
-    "autocorrect", "settle",
+    "autocorrect", "settle", "baseline", "compare",
 ])
 
 

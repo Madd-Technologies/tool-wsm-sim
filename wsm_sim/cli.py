@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import Config, SimError, Simulator, format_timeline, format_requests, filter_requests, format_ui
+from .core import (Config, SimError, Simulator, delete_baseline, filter_requests, format_compare, format_requests,
+                   format_timeline, format_ui, list_baselines)
 from .flow import load_flow, run_flow
 
 KEYS_HELP = "return, escape, delete, tab, space, up, down, left, right, home, end, pageup, pagedown, or a combo like cmd+a"
@@ -86,8 +87,18 @@ def build_parser() -> argparse.ArgumentParser:
     bu.add_argument("--width", type=int, default=260, help="width of each frame in pixels")
     bu.add_argument("--tap", metavar="LABEL", help="tap this once recording starts")
 
+    co = cmd("compare", "save the screen as a known-good capture, or check the screen against one (exit 1 when it differs)")
+    co.add_argument("action", choices=["save", "check", "list", "delete"])
+    co.add_argument("name", nargs="?", help="saved screen name (check also takes a PNG path)")
+    co.add_argument("-o", "--output", default="compare.png", help="check: where to save the saved | now | changes picture")
+    co.add_argument("--ignore", action="append", default=[], metavar="X,Y,W,H", help="leave out a rectangle (screenshot pixels; repeatable)")
+    co.add_argument("--ignore-label", action="append", default=[], metavar="TEXT", help="leave out elements whose label contains this (repeatable)")
+    co.add_argument("--with-status-bar", action="store_true", help="compare the clock and battery too")
+    co.add_argument("--tolerance", type=int, default=32, help="colour difference per channel to ignore, 0-255")
+    co.add_argument("--threshold", type=float, default=0.0, help="percent of the screen allowed to change")
+
     # network, speed, live view
-    ne = cmd("network", "log the simulator's network connections through a proxy in the guest (hosts and sizes, no content)")
+    ne = cmd("network", "log the simulator's network connections, watched passively in the guest (hosts and sizes, no content)")
     ne.add_argument("action", choices=["start", "show", "stop"])
     ne.add_argument("--minutes", type=float, default=15, help="start: stop by itself after this long (max 60)")
     ne.add_argument("--app", help="show/stop: only this process name")
@@ -115,6 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--index", type=int, default=0, help="which match, when several share the label")
     t.add_argument("--role", help="only match this role, e.g. Button")
     t.add_argument("--exact", action="store_true", help="whole-label matches only")
+    t.add_argument("--ref", help="an element ref from the last `ui` list, e.g. e3")
     g = t.add_mutually_exclusive_group()
     g.add_argument("--double", action="store_true", help="double-tap")
     g.add_argument("--long", type=int, nargs="?", const=800, metavar="MS", help="long-press (default 800 ms)")
@@ -224,7 +236,7 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         saved = str(Path(args.output).resolve())
         return {"saved": saved, "bytes": len(data)} if args.json else saved
     if c == "ui":
-        r = sim.ui(args.all, True, args.text, args.role)
+        r = sim.ui(args.all, True, args.text, args.role, remember=True)
         return r if args.json else format_ui(r)
     if c == "audit":
         issues = sim.audit()
@@ -246,6 +258,31 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         r["saved"] = str(Path(args.output).resolve())
         return r if args.json else (f'{r["frames"]} frames ({r["columns"]}x{r["rows"]}, left to right) at '
                                     + ", ".join(f"{t}s" for t in r["times"]) + f': {r["saved"]}')
+    if c == "compare":
+        if args.action == "list":
+            rows = list_baselines()
+            return rows if args.json else ([f'{b["name"]}: {b["device"] or "?"} saved {b["saved"] or "?"}' for b in rows]
+                                           or "no saved screens yet")
+        if not args.name:
+            raise SimError(f"compare {args.action} needs a name")
+        if args.action == "delete":
+            return delete_baseline(args.name)
+        if args.action == "save":
+            r = sim.baseline_save(args.name)
+            return r if args.json else f'saved "{args.name}" ({r["device"]}): {r["path"]}'
+        try:
+            boxes = [[float(v) for v in s.split(",")] for s in args.ignore]
+        except ValueError:
+            raise SimError("--ignore takes X,Y,W,H")
+        if any(len(b) != 4 for b in boxes):
+            raise SimError("--ignore takes X,Y,W,H")
+        r = sim.compare(args.name, boxes, args.ignore_label, not args.with_status_bar, args.tolerance, args.threshold)
+        Path(args.output).write_bytes(r.pop("image"))
+        r["picture"] = str(Path(args.output).resolve())
+        text = r if args.json else format_compare(r, args.name) + f'\n{r["picture"]}'
+        if not r["passed"]:
+            raise _FlowFailed(json.dumps(text) if args.json else text)
+        return text
     if c == "network":
         if args.action == "start":
             r = sim.network_start(args.minutes)
@@ -291,10 +328,10 @@ def _dispatch(sim: Simulator, args: argparse.Namespace):
         return "stopped"
     if c == "tap":
         if args.double:
-            return sim.double_tap(args.label, args.x, args.y, args.index)
+            return sim.double_tap(args.label, args.x, args.y, args.index, args.ref)
         if args.long:
-            return sim.long_press(args.label, args.x, args.y, args.long, args.index)
-        return sim.tap(args.label, args.x, args.y, args.index, args.role, args.exact)
+            return sim.long_press(args.label, args.x, args.y, args.long, args.index, args.ref)
+        return sim.tap(args.label, args.x, args.y, args.index, args.role, args.exact, args.ref)
     if c == "swipe":
         return sim.swipe(args.x1, args.y1, args.x2, args.y2, args.ms)
     if c == "scroll":

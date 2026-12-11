@@ -55,10 +55,11 @@ or, from a clone, `pip install .`. You can also run it without installing: `pyth
 |---|---|---|
 | Devices | `doctor`, `devices`, `boot`, `shutdown`, `erase --yes` | `sim_doctor`, `sim_devices`, `sim_boot`, `sim_erase` |
 | Apps | `install`, `launch` (with `--env` and `--capture`), `terminate`, `uninstall`, `apps`, `open-url`, `logs` | `sim_install`, `sim_launch`, `sim_terminate`, `sim_uninstall`, `sim_apps`, `sim_open_url`, `sim_logs` |
-| Reading the screen | `screenshot`, `ui` (`--all`, `--text`, `--role`), `audit` | `sim_screenshot`, `sim_ui`, `sim_audit` |
-| Touch and keys | `tap` (by label or point, `--double`, `--long`), `swipe`, `scroll` (`--to TEXT`), `type`, `key` (combos such as `cmd+a`), `home`, `rotate`, `shake` | `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_hardware` |
+| Reading the screen | `screenshot`, `ui` (`--all`, `--text`, `--role`; each element gets a ref such as `e3`), `audit` | `sim_screenshot`, `sim_ui`, `sim_audit` |
+| Touch and keys | `tap` (by label, `--ref` or point, `--double`, `--long`), `swipe`, `scroll` (`--to TEXT`), `type`, `key` (combos such as `cmd+a`), `home`, `rotate`, `shake` | `sim_tap`, `sim_swipe`, `sim_scroll`, `sim_type`, `sim_key`, `sim_hardware` |
 | Waiting and checking | `wait` (`--gone`), `assert` (`--not`) | `sim_wait_for` |
 | Watching the screen | `settle`, `watch` (`--tap`), `burst` (`--tap`) | `sim_settle`, `sim_watch`, `sim_burst` |
+| Comparing with a saved screen | `compare save` / `check` / `list` / `delete` | `sim_compare` |
 | Network, speed, live view | `network start` / `show` / `stop`, `perf`, `launch-time`, `live` | `sim_network`, `sim_perf`, `sim_launch_time`, `sim_live` |
 | Device states | `settings` (light or dark, Dynamic Type, Increase Contrast, GPS location, a demo status bar, autocorrect), `privacy` (grant, revoke or reset permissions), `push`, `biometric` (Face ID / Touch ID), `clipboard`, `add-media` | `sim_settings`, `sim_privacy`, `sim_push`, `sim_biometric`, `sim_clipboard`, `sim_add_media` |
 | Evidence | `record start` / `record stop -o run.mp4` | `sim_record` |
@@ -101,7 +102,7 @@ Add `--json` to any command for machine-readable output, and `--device NAME|UDID
 
 An AI model can't watch video, but these three tools give it the frames it needs for UI checks:
 
-- **`settle`** takes screenshots until two in a row match, then returns that one, so a check never judges a half-finished transition. On a still screen it returns in under a second. A spinner or video never settles, so it returns the last frame when the timeout runs out and says so.
+- **`settle`** takes screenshots until three in a row match (two can both catch the blank frame an app shows while it loads), then returns that one, so a check never judges a half-finished transition. On a still screen it returns in under a second. A spinner or video never settles, so it returns the last frame when the timeout runs out and says so.
 - **`watch [seconds] [--tap LABEL]`** samples the screen's labels and prints a timeline of what appeared and what disappeared, catching toasts, spinners, banners and errors that vanish before a screenshot. It's text only, so it's cheap. Each sample walks the accessibility tree, so the resolution is about 0.3 s on simple screens and 0.7 s on long lists.
 - **`burst [seconds] [--tap LABEL]`** records at full frame rate and returns one contact-sheet image of evenly spaced frames, left to right and then down, with their times. It shows an animation, a layout jump or a flicker in a single image. It needs ffmpeg on the host (`winget install Gyan.FFmpeg`, or set `WSM_SIM_FFMPEG`). The Simulator records a frame only when the screen changes, and burst holds the last frame to fill the time.
 
@@ -109,6 +110,19 @@ An AI model can't watch video, but these three tools give it the frames it needs
 wsm-sim tap "Save"; wsm-sim settle -o saved.png
 wsm-sim watch 4 --tap "Save"          # 0.25s + StaticText: Saving... / 1.10s - StaticText: Saving...
 wsm-sim burst 1.5 --tap "Open" --frames 9 --columns 3 -o open-animation.jpg
+```
+
+## Comparing with a saved screen
+
+`compare save NAME` keeps the screen as it is now (settled first) as a known-good capture. `compare check NAME` waits for the screen to settle, compares, and reports the share of the screen that changed and each changed region, with the labels of the elements in it. It also saves a picture: the saved screen, the screen now, and the changes in red, with each region boxed in yellow. It catches a layout change a look at a screenshot would miss.
+
+- The status bar (clock, battery, signal) is left out; `--with-status-bar` keeps it. `--ignore X,Y,W,H` (screenshot pixels) and `--ignore-label TEXT` (elements whose label contains it, such as a date or a count) leave out more. Ignored areas show in blue.
+- Both screens are shrunk to about one pixel per point in the guest, so a 1-point shift still shows, and the comparison runs on this computer with no dependencies. A colour difference of up to `--tolerance` (default 32 of 255) per channel, and isolated specks, don't count.
+- `check` exits 1 when more than `--threshold` percent (default 0) changed, so a script can fail on it. Saved screens live under `%LOCALAPPDATA%\wsm-sim\baselines` (or `WSM_SIM_HOME`), and `check` also takes the path of any PNG. Compare needs the same device and orientation.
+
+```powershell
+wsm-sim compare save home
+wsm-sim compare check home --ignore-label "Updated" -o home-diff.png
 ```
 
 ## Network, speed and a live view
@@ -140,22 +154,23 @@ A flow is a JSON list of steps. Each step has one action, whose value is its mai
   {"assert": "Welcome"},
   {"assert_not": "Something went wrong"},
   {"appearance": "dark"},
-  {"screenshot": "home-dark"}
+  {"screenshot": "home-dark"},
+  {"compare": "home-dark", "ignore_labels": ["Updated"]}
 ]
 ```
 
-The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard`, `status_bar`, `autocorrect` and `settle`. A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
+The actions are `launch`, `terminate`, `open_url`, `tap`, `double_tap`, `long_press`, `type`, `key`, `swipe`, `scroll`, `scroll_to`, `wait`, `wait_gone`, `assert`, `assert_not`, `screenshot`, `sleep`, `home`, `rotate`, `shake`, `appearance`, `content_size`, `location`, `privacy`, `push`, `biometric`, `clipboard`, `status_bar`, `autocorrect`, `settle`, `baseline` (save the screen under a name) and `compare` (fail when the screen differs from a saved one; options `ignore`, `ignore_labels`, `tolerance`, `threshold`). A tap can take a label (`{"tap": "OK"}`) or a point (`{"tap": [600, 1200]}`).
 
 ## MCP server
 
 The server speaks MCP over stdio and needs no dependencies. Its tools are listed in the table above. A few choices keep it cheap for agents:
 
-- `sim_ui` returns a compact table by default, about a third the size of the JSON.
+- `sim_ui` returns a compact table by default, about a third the size of the JSON. Each element has a ref (`e1`, `e2`, ...), and `sim_tap ref=e3` presses exactly that element, even one with no label or a label it shares with others. The ref is checked against the screen when used: if the element has gone, the tap fails instead of pressing whatever is there now.
 - The action tools take `observe: true`, which returns the next screen's elements with the result, so an agent needs no separate `sim_ui` call.
 - `sim_screenshot` returns a JPEG shrunk to 600 px wide, about 40 KB instead of over 1 MB. A note with it gives the factor that turns points read off the image into tap coordinates. Pass `full: true` for the full-size PNG, or `save_to` to write it to disk.
 - `sim_run_flow` runs a whole test in one call, and returns a screenshot if it fails.
 
-Agents usually do best with `sim_ui` plus `sim_tap` by label, keeping screenshots for checking how things look.
+Agents usually do best with `sim_ui` plus `sim_tap` by label or ref, keeping screenshots for checking how things look.
 
 ### Testing any app
 
