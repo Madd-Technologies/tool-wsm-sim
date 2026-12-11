@@ -13,6 +13,7 @@ from wsm_sim.core import (Config, SimError, Simulator, audit_elements, baseline_
                           labels_in, list_baselines, log_action, parse_perf, status_bar_points, summarize_labels,
                           summarize_launches, summarize_perf)
 from wsm_sim.mcp import TOOLS, Server
+from wsm_sim import phones
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
 
@@ -324,6 +325,7 @@ class Mcp(unittest.TestCase):
     def setUp(self):
         self.sim = FakeSim([el("Button", "OK")])
         self.server = Server(sim=self.sim)
+        self.server.phones = FakeSim()
 
     def rpc(self, method, params=None, mid=1):
         return self.server.handle({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
@@ -354,7 +356,7 @@ class Mcp(unittest.TestCase):
                 "sim_settle": {}, "sim_watch": {}, "sim_burst": {},
                 "sim_network": {"action": "show", "host": "example"}, "sim_perf": {"bundle": "b"},
                 "sim_launch_time": {"bundle": "b"}, "sim_live": {"action": "stop"},
-                "sim_compare": {"action": "check", "name": "good"}}
+                "sim_compare": {"action": "check", "name": "good"}, "sim_phone": {"action": "apps"}}
         for t in TOOLS:
             r = self.rpc("tools/call", {"name": t["name"], "arguments": args.get(t["name"], {})})["result"]
             self.assertFalse(r["isError"], (t["name"], r))
@@ -564,6 +566,91 @@ class Compare(unittest.TestCase):
         self.assertIn("Differs", report["steps"][1]["error"])
 
 
+def ctl_json(result=None, error=None):
+    data = {"info": {"outcome": "failed" if error else "success", "jsonVersion": 3}}
+    if result is not None:
+        data["result"] = result
+    if error:
+        data["error"] = error
+    return json.dumps(data)
+
+
+IPHONE = {"identifier": "ABC-123", "hardwareProperties": {"marketingName": "iPhone 16", "udid": "00008140-0001", "platform": "iOS",
+                                                           "reality": "physical"},
+          "deviceProperties": {"name": "Test iPhone", "osVersionNumber": "26.1", "developerModeStatus": "enabled"},
+          "connectionProperties": {"pairingState": "paired", "transportType": "wired", "tunnelState": "connected"}}
+APP_URL = "file:///private/var/containers/Bundle/Application/F00/My.app/"
+
+
+class PhoneGuest:
+    """Answers devicectl commands by what they ask."""
+
+    def __init__(self, devices=(IPHONE,)):
+        self.devices, self.commands = list(devices), []
+
+    def run(self, cmd, **k):
+        self.commands.append(cmd)
+        if "list devices" in cmd:
+            return ctl_json({"devices": self.devices})
+        if "info apps" in cmd:
+            return ctl_json({"apps": [{"bundleIdentifier": "com.example.my", "name": "My", "version": "1.2", "url": APP_URL,
+                                       "builtByDeveloper": True}]})
+        if "info processes" in cmd:
+            return ctl_json({"runningProcesses": [
+                {"executable": "file:///var/containers/Bundle/Application/F00/My.app/My", "processIdentifier": 412},
+                {"executable": "file:///usr/libexec/backboardd", "processIdentifier": 60}]})
+        if "process launch" in cmd:
+            return ctl_json({"process": {"processIdentifier": 777}})
+        if "lockState" in cmd:
+            return ctl_json({"passcodeRequired": False})
+        if "uninstall" in cmd:
+            return ctl_json(error={"userInfo": {"NSLocalizedDescription": {"string": "The app is not installed."},
+                                                "NSUnderlyingError": {"error": {"userInfo": {"NSLocalizedFailureReason": {"string": "No such bundle."}}}}}})
+        return ctl_json({})
+
+
+class Phone(unittest.TestCase):
+    def make(self, **k):
+        sim = Simulator(Config())
+        sim.g = PhoneGuest(**k)
+        return phones.Phones(sim)
+
+    def test_list_and_format(self):
+        ph = self.make()
+        self.assertEqual(ph.list()[0]["name"], "Test iPhone")
+        self.assertIn("Test iPhone: iPhone 16, iOS 26.1, wired, ready", phones.format_devices(ph.list()))
+        self.assertIn("plug it into the PC", phones.format_devices([]))
+
+    def test_pick_explains_what_is_wrong(self):
+        with self.assertRaises(SimError) as e:
+            self.make(devices=[]).pick()
+        self.assertIn("tap Trust", str(e.exception))
+        unpaired = json.loads(json.dumps(IPHONE))
+        unpaired["connectionProperties"]["pairingState"] = "unpaired"
+        with self.assertRaises(SimError) as e:
+            self.make(devices=[unpaired]).pick()
+        self.assertIn("not paired", str(e.exception))
+        with self.assertRaises(SimError):
+            self.make().pick("iPad")
+        self.assertEqual(self.make().pick("00008140-0001")["id"], "ABC-123")
+
+    def test_launch_terminate_and_errors(self):
+        ph = self.make()
+        self.assertEqual(ph.launch("com.example.my")["pid"], 777)
+        self.assertIn("--terminate-existing", ph.g.commands[-1])
+        self.assertEqual(ph.terminate("com.example.my"), "stopped com.example.my on Test iPhone")
+        self.assertIn("--pid 412", ph.g.commands[-1])
+        with self.assertRaises(SimError) as e:
+            ph.uninstall("com.example.gone")
+        self.assertEqual(str(e.exception), "devicectl: The app is not installed. No such bundle.")
+        self.assertTrue(self.make().info()["locked"] is False)
+
+    def test_pids_only_inside_the_app(self):
+        procs = {"result": {"runningProcesses": [{"executable": "file:///private/var/x/My.app/My", "processIdentifier": 1},
+                                                 {"executable": "file:///private/var/x/My.appendix/My", "processIdentifier": 2}]}}
+        self.assertEqual(phones.pids_for(procs, "file:///var/x/My.app/"), [1])
+
+
 class Cli(unittest.TestCase):
     def test_every_command_parses(self):
         p = build_parser()
@@ -575,7 +662,8 @@ class Cli(unittest.TestCase):
                      ["settings", "--autocorrect", "off"], ["settle", "--max-width", "400"], ["watch", "4", "--tap", "Save"],
                      ["burst", "1.5", "--frames", "9", "--columns", "3", "-o", "b.jpg"], ["key", "cmd+a"], ["assert", "OK", "--not"], ["mcp"],
                      ["compare", "save", "home"], ["compare", "check", "home", "--ignore", "0,0,10,10", "--ignore-label", "Updated", "--threshold", "0.5"],
-                     ["compare", "list"], ["tap", "--ref", "e3"]):
+                     ["compare", "list"], ["tap", "--ref", "e3"], ["phone", "list"], ["phone", "install", "a.ipa", "--on", "iPad"],
+                     ["phone", "launch", "com.example", "--keep"], ["phone", "pull", "com.example", "Documents/x.json", "-o", "x.json"]):
             p.parse_args(argv)
 
 

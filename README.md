@@ -65,6 +65,7 @@ or, from a clone, `pip install .`. You can also run it without installing: `pyth
 | Evidence | `record start` / `record stop -o run.mp4` | `sim_record` |
 | App internals | `app-data files`, `defaults`, `pull`, `container`, `console`, `crashes` | `sim_app_data` |
 | Repeatable tests | `flow test.json` | `sim_run_flow` |
+| Real iPhones and iPads over USB | `phone list` / `info` / `apps` / `install` / `uninstall` / `launch` / `terminate` / `pull` | `sim_phone` |
 
 ## Command line
 
@@ -137,6 +138,24 @@ wsm-sim network start; wsm-sim tap "Refresh"; wsm-sim network stop --bundle com.
 wsm-sim perf com.example.app --seconds 20
 wsm-sim launch-time com.example.app --runs 5
 wsm-sim live --open
+```
+
+## Real iPhones and iPads over USB
+
+WSM can pass an iPhone or iPad plugged into the PC through to the Mac (Settings > USB devices), where Xcode sees it. `phone` drives it through Xcode's `devicectl`:
+
+- `phone list` and `phone info` show the attached devices, with model, iOS version, pairing and whether the device is locked.
+- `phone apps` lists the installed apps (`--all` adds Apple's).
+- `phone install` takes a signed device build: an `.ipa`, or a `.app` folder or an archive holding one.
+- `phone uninstall`, `phone launch` (`--keep` brings a running app forward) and `phone terminate` manage an app by bundle id.
+- `phone pull BUNDLE PATH` copies a file out of a development app's data container.
+
+`devicectl` can't take screenshots, tap or read the screen, so screen checks stay on the simulator. Launching needs Developer Mode on the device and an app signed for it. `--on NAME` picks a device when several are attached. A device attached to the Mac is unavailable to Windows until WSM releases it. If a device doesn't show up, unlock it and tap Trust. iTunes, Apple Devices or 3uTools on Windows can also hold a device back.
+
+```powershell
+wsm-sim phone list
+wsm-sim phone install .\build\MyApp.ipa
+wsm-sim phone launch com.example.myapp
 ```
 
 ## Flows
@@ -226,6 +245,7 @@ open("shot.png", "wb").write(sim.screenshot())
 - **Shared simulator.** Every session that drives the same simulator sees the same screen. Coordinate between agents and people before tapping. `erase`, `biometric`, `privacy` and `settings` change the device for everyone.
 - **Face ID and Touch ID** use the Simulator's own notifications. `enroll` first, then `match` or `fail` while the app is asking.
 - **Action log.** Taps, swipes, keys, launches and URLs opened go to `actions.jsonl` in `%LOCALAPPDATA%\wsm-sim` (`~/.wsm-sim` elsewhere, or `WSM_SIM_HOME`), which the live view reads. It keeps the last 200 entries and never the text typed.
+- **macOS 27 is experimental in WSM.** wsm-sim works the same on a macOS 27 guest, and `doctor` says when it is on one. Xcode 27 and later need Apple silicon, so an Intel guest keeps Xcode 26 and its iOS 26 simulators. If that Xcode won't run on macOS 27, `doctor` says so. After WSM builds macOS 27, check `doctor` again: Accessibility access for SSH may need granting a second time.
 - **Never force-kill QEMU** to stop the VM. Quit it from WSM.
 
 ## License

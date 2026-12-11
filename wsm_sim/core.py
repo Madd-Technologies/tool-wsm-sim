@@ -1119,8 +1119,13 @@ class Simulator:
             checks.append(("macOS reachable over SSH", True, f"macOS {arch[1]} ({arch[0]})"))
         except SimError as e:
             return [("macOS reachable over SSH", False, str(e))]
+        major = int(arch[1].split(".")[0]) if arch[1].split(".")[0].isdigit() else 0
+        if major >= 27:
+            checks.append(("macOS 27 (experimental in WSM)", True, f"build {self.g.run('sw_vers -buildVersion', check=False).strip()}; "
+                           "report anything that works on macOS 26 but not here"))
         x = self.g.run("xcodebuild -version 2>&1 | head -1", check=False).strip()
-        checks.append(("Xcode", x.startswith("Xcode"), x or "not installed"))
+        hint = "" if x.startswith("Xcode") or major < 27 else "; this Xcode may not run on macOS 27 yet: open it once in the Mac to see why"
+        checks.append(("Xcode", x.startswith("Xcode"), (x or "not installed") + hint))
         if "Bad CPU type" in x or (arch[0] == "x86_64" and x.startswith("Xcode 27")):
             checks.append(("Xcode runs on this CPU", False, "Xcode 27 and later are Apple silicon only; on an Intel guest use Xcode 26.x"))
         rt = self.g.run("xcrun simctl list runtimes 2>/dev/null | grep -c iOS", check=False).strip()
@@ -1133,6 +1138,14 @@ class Simulator:
             checks.append(("Booted device", True, f"{d['name']} ({d['runtime']})"))
         except SimError as e:
             checks.append(("Booted device", False, str(e)))
+        if x.startswith("Xcode"):
+            from .phones import Phones  # optional: a plugged-in device never fails the check
+            try:
+                phones = Phones(self).list()
+                checks.append(("iPhones and iPads over USB", True, ", ".join(f'{p["name"]} ({p["os"]})' for p in phones)
+                               or "none attached (optional: plug one in for sim_phone)"))
+            except SimError as e:
+                checks.append(("iPhones and iPads over USB", True, f"unknown ({e})"))
         return checks
 
 

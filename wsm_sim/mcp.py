@@ -56,6 +56,7 @@ TOOLS: list[dict] = [
     {"name": "sim_burst", "description": "Record a few seconds at full frame rate and get one contact-sheet image of evenly spaced frames (left to right, top to bottom) with their times, to judge animations, transitions, layout jumps and flicker. With tap, presses that label once recording starts. Needs ffmpeg on the host.", "inputSchema": _obj({"seconds": N, "frames": I, "columns": I, "width": I, "tap": S})},
     {"name": "sim_network", "description": "See the app's network traffic. start logs the guest's connections passively (nothing is routed or changed; it stops by itself after minutes, default 15); show lists the connections closed so far with host, bytes, duration and which process made them, per host and newest last; stop ends it and adds those still open. No content is kept: host names come from TLS server names and DNS answers; plain HTTP adds method, path and status. Filter with bundle, app or host. Use it to tell a broken screen from a failed or missing API call.", "inputSchema": _obj({"action": _enum("start", "show", "stop"), "minutes": N, "bundle": S, "app": S, "host": S}, ["action"])},
     {"name": "sim_compare", "description": "Check the screen against a saved known-good capture, to catch layout changes a look would miss. save stores the screen now (settled) under name; check waits for the screen to settle, compares, and returns the share of the screen that changed, each changed region with the labels in it, and a picture: saved | now | changes in red. The status bar (clock, battery) is left out; ignore ([[x, y, w, h], ...] in screenshot pixels) and ignore_labels (elements whose label contains a text, e.g. a date) leave out more. passed means changed_percent <= threshold (default 0). list and delete manage saved screens. name can also be a PNG path for check. Same device and orientation only.", "inputSchema": _obj({"action": _enum("save", "check", "list", "delete"), "name": S, "ignore": {"type": "array", "items": {"type": "array", "items": N}}, "ignore_labels": {"type": "array", "items": S}, "status_bar": {**B, "description": "false to compare the status bar too"}, "tolerance": {**I, "description": "colour difference per channel to ignore, 0-255 (default 32)"}, "threshold": {**N, "description": "percent of the screen allowed to change (default 0)"}, "save_to": {**S, "description": "host path for the picture as a PNG"}}, ["action"])},
+    {"name": "sim_phone", "description": "A real iPhone or iPad plugged into the PC and passed through to the Mac (WSM Settings > USB devices), through Xcode's devicectl: list attached devices, info (model, iOS, paired, locked), apps (all=true adds Apple's), install (source: a host .ipa or signed .app), uninstall, launch (restart=false brings it forward), terminate, pull (path in a development app's data container; save_to keeps it on the host). No screenshots or taps: devicectl can't do them, so check screens on the simulator. device picks one by name or UDID.", "inputSchema": _obj({"action": _enum("list", "info", "apps", "install", "uninstall", "launch", "terminate", "pull"), "device": S, "bundle": S, "source": S, "path": S, "save_to": S, "all": B, "restart": B}, ["action"])},
     {"name": "sim_perf", "description": "Sample a running app's CPU (100% = one core) and memory for a few seconds, e.g. while a flow or sim_scroll runs in between, to catch a busy loop, a leak or a slow screen.", "inputSchema": _obj({"bundle": S, "seconds": N, "interval": N}, ["bundle"])},
     {"name": "sim_launch_time", "description": "Restart an app a few times and time each launch from screenshots: first frame and ready (screen stopped changing), with medians. Restarts the app, so not while someone else is using it.", "inputSchema": _obj({"bundle": S, "runs": I, "timeout": N}, ["bundle"])},
     {"name": "sim_live", "description": "Start (or stop) a live view for the person: a page on this computer showing the device screen a few times a second and each action as it happens, taps drawn where they land. Returns the URL to give them. Frames are only taken while the page is open.", "inputSchema": _obj({"action": _enum("start", "stop"), "port": I, "fps": N, "width": I})},
@@ -93,6 +94,7 @@ class Server:
     def __init__(self, config: Optional[Config] = None, sim: Optional[Simulator] = None):
         self.sim = sim or Simulator(config)
         self.live = None
+        self.phones = None  # tests put a stand-in here
 
     def _observe(self, a: dict, result: Any) -> list[dict]:
         out = [_text(result)]
@@ -275,6 +277,8 @@ class Server:
             return self._burst(a)
         if name == "sim_network":
             return [_text(self._network(a))]
+        if name == "sim_phone":
+            return [_text(self._phone(a))]
         if name == "sim_compare":
             return self._compare(a)
         if name == "sim_live":
@@ -298,6 +302,32 @@ class Server:
         rows = filter_requests(r["requests"], app, a.get("host"))
         note = "" if act == "stop" else ("still capturing" if r["capturing"] else "capture has stopped")
         return format_requests(rows) + (f"\n({note})" if note else "")
+
+    def _phone(self, a: dict) -> Any:
+        from .phones import Phones, format_devices
+        ph, act, dev = self.phones or Phones(self.sim), a["action"], a.get("device")
+        if act == "list":
+            return format_devices(ph.list())
+        if act == "info":
+            return ph.info(dev)
+        if act == "apps":
+            return ph.apps(dev, bool(a.get("all")))
+        if act == "install":
+            return ph.install(a["source"], dev)
+        if act == "uninstall":
+            return ph.uninstall(a["bundle"], dev)
+        if act == "launch":
+            return ph.launch(a["bundle"], dev, a.get("restart", True) is not False)
+        if act == "terminate":
+            return ph.terminate(a["bundle"], dev)
+        data = ph.pull(a["bundle"], a["path"], dev)
+        if a.get("save_to"):
+            Path(a["save_to"]).write_bytes(data)
+            return f"saved {len(data)} bytes to {Path(a['save_to']).resolve()}"
+        try:
+            return data.decode("utf-8")[:100000]
+        except UnicodeDecodeError:
+            return f"{len(data)} bytes of binary data; pass save_to to keep it"
 
     def _compare(self, a: dict) -> list[dict]:
         s, act = self.sim, a["action"]
@@ -349,7 +379,7 @@ class Server:
                 "serverInfo": {"name": "wsm-sim", "version": __version__},
                 "instructions": "Drives the iOS Simulator in a WSM macOS VM. Start with sim_doctor. Use sim_ui to read the "
                 "screen and sim_tap with a label to press things (pass observe=true to get the next screen back); "
-                "sim_settle before judging a screen, sim_watch to catch things that flash by, sim_burst to see motion, sim_compare to check a screen against a saved good one; sim_network to see the app's connections, sim_perf and sim_launch_time for speed, sim_live to give the person a live view; "
+                "sim_settle before judging a screen, sim_watch to catch things that flash by, sim_burst to see motion, sim_compare to check a screen against a saved good one; sim_network to see the app's connections, sim_perf and sim_launch_time for speed, sim_live to give the person a live view; sim_phone for a real iPhone or iPad plugged in over USB (apps only, no screen); "
                 "sim_screenshot to check how it looks; sim_settings, sim_privacy, sim_push and sim_biometric to set up "
                 "states; sim_run_flow for repeatable multi-step tests. The simulator may be shared and signed in to "
                 "real accounts: never send, buy or delete anything unless the user asked. " + COORDS,
