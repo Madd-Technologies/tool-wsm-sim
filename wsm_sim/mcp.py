@@ -40,7 +40,7 @@ def _enum(*v: str, **extra) -> dict:
 
 
 TOOLS: list[dict] = [
-    {"name": "sim_doctor", "description": "Check that the macOS VM, Xcode, an iOS runtime, Accessibility access and a booted device are ready. Run this first when anything fails.", "inputSchema": _obj({})},
+    {"name": "sim_doctor", "description": "Check that the macOS VM, Xcode, an iOS runtime, Accessibility access and a booted device are ready, and list iPhones and iPads attached over USB. Run this first when anything fails.", "inputSchema": _obj({})},
     {"name": "sim_devices", "description": "List simulator devices with their state and UDID.", "inputSchema": _obj({})},
     {"name": "sim_boot", "description": "Boot a device (default: an iPhone) and open it in the Simulator app. The first boot of a runtime can take many minutes.", "inputSchema": _obj({"device": {**S, "description": "device name or UDID"}})},
     {"name": "sim_install", "description": "Install a simulator build: a .app folder or .tar.gz/.zip path on the host, or an http(s) URL to an archive.", "inputSchema": _obj({"source": S}, ["source"])},

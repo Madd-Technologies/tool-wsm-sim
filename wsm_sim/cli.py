@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         return sub.add_parser(name, help=text, description=text)
 
     # devices and apps
-    cmd("doctor", "check SSH, Xcode, runtimes, Accessibility and the booted device")
+    cmd("doctor", "check SSH, Xcode, runtimes, Accessibility, the booted device and USB devices")
     cmd("devices", "list simulator devices")
     cmd("boot", "boot a device and open it in the Simulator app").add_argument("name", nargs="?", help="device name or UDID")
     cmd("shutdown", "shut down every simulator device")
@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     sh = cmd("screenshot", "save a PNG of the device screen")
     sh.add_argument("-o", "--output", default="screenshot.png")
     sh.add_argument("--max-width", type=int, help="shrink to this width (saves a JPEG if the name ends in .jpg)")
-    u = cmd("ui", "list on-screen elements with their centre points")
+    u = cmd("ui", "list on-screen elements with a ref and their centre points")
     u.add_argument("--all", action="store_true", help="include controls with no label")
     u.add_argument("--text", help="only labels containing this")
     u.add_argument("--role", help="only this role, e.g. Button")
@@ -128,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     lv.add_argument("--open", action="store_true", help="open it in the default browser")
 
     # touch and keys
-    t = cmd("tap", "tap an element by label, or a point with --x/--y")
+    t = cmd("tap", "tap an element by label, by --ref from the last `ui` list, or a point with --x/--y")
     t.add_argument("label", nargs="?")
     t.add_argument("--x", type=float)
     t.add_argument("--y", type=float)
@@ -161,7 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     asr.add_argument("--not", dest="absent", action="store_true")
 
     # device state
-    st = cmd("settings", "show or change appearance, text size, contrast, location and status bar")
+    st = cmd("settings", "show or change appearance, text size, contrast, location, status bar and autocorrect")
     st.add_argument("--appearance", choices=["light", "dark"])
     st.add_argument("--text-size", choices=list(Simulator.CONTENT_SIZES), help="Dynamic Type size")
     st.add_argument("--contrast", choices=["on", "off"], help="Increase Contrast")
